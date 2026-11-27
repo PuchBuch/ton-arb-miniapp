@@ -4,7 +4,7 @@ import time
 from contextlib import asynccontextmanager
 import aiohttp
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
@@ -56,13 +56,21 @@ async def serve_index():
         html = f.read()
     return html.replace("__BOT_USERNAME__", settings.BOT_USERNAME)
 
+# Манифест и иконку загружают кошельки со своих доменов — нужен CORS
+PUBLIC_CORS = {"Access-Control-Allow-Origin": "*"}
+
 @app.get("/tonconnect-manifest.json")
 async def serve_tonconnect_manifest():
+    base_url = settings.WEBAPP_URL.rstrip("/")
     return JSONResponse({
-        "url": settings.WEBAPP_URL,
+        "url": base_url,
         "name": "TON Wallet Arbitrage & Alerts",
-        "iconUrl": "https://ton.org/download/ton_symbol.png"
-    })
+        "iconUrl": f"{base_url}/static/icon.png",
+    }, headers=PUBLIC_CORS)
+
+@app.get("/static/icon.png")
+async def serve_icon():
+    return FileResponse("static/icon.png", media_type="image/png", headers=PUBLIC_CORS)
 
 SPREADS_TTL = 20.0
 VOLUME_STEP = 50
