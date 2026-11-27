@@ -24,6 +24,7 @@
     }
     h2 { font-size: 15px; margin: 0 0 10px 0; }
     .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 13px; }
+    .card > .row:last-child { margin-bottom: 0; }
     input, select, button {
       background: var(--tg-theme-bg-color, #181818);
       color: var(--tg-theme-text-color, #fff);
@@ -116,7 +117,6 @@
         <option value="DOGS">DOGS</option>
         <option value="HMSTR">HMSTR</option>
         <option value="CATI">CATI</option>
-        <option value="X">X (X Empire)</option>
         <option value="BTC">BTC</option>
         <option value="ETH">ETH</option>
         <option value="SOL">SOL</option>
@@ -216,13 +216,18 @@
         const secondPrice = s.ston_price === null ? 'нет данных' : `$${esc(s.ston_price)}`;
         const secondLabel = s.type === 'ton_dex' ? `STON: ${secondPrice}` : `OKX: ${secondPrice}`;
         const firstPrice = s.cex_price === null ? 'нет данных' : `$${esc(s.cex_price)}`;
-        const firstLabel = s.type === 'ton_dex' ? `${esc(s.cex_name)}: ${firstPrice}` : `Bybit: ${firstPrice}`;
-        const coinUrl = encodeURIComponent(s.coin);
-        const thirdRow = s.route3_label ? `
+        // cex_name = null: монета не торгуется на CEX (X) — показываем только цену STON.fi
+        const firstLabel = s.type === 'ton_dex'
+          ? (s.cex_name ? `${esc(s.cex_name)}: ${firstPrice}` : '')
+          : `Bybit: ${firstPrice}`;
+        const pricesLine = [firstLabel, secondLabel].filter(Boolean).join(' | ');
+        const routeRow = (label, pct, usdt) => label ? `
           <div class="row">
-            <span>${esc(s.route3_label)}:</span>
-            ${fmtSpread(s.route3_pct, s.route3_usdt)}
+            <span>${esc(label)}:</span>
+            ${fmtSpread(pct, usdt)}
           </div>` : '';
+        const coinUrl = encodeURIComponent(s.coin);
+        const thirdRow = routeRow(s.route3_label, s.route3_pct, s.route3_usdt);
         const dexLinks = s.type === 'ton_dex' ? `
           <div class="row" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #333; margin-bottom: 0;">
             <a href="https://app.ston.fi/swap?chartVisible=false&ft=USDT&tt=${coinUrl}" target="_blank" rel="noopener" style="color: #2ea6ff; text-decoration: none; font-weight: 600;">↗ STON.fi</a>
@@ -233,16 +238,10 @@
           <div class="card">
             <div class="row">
               <strong>${esc(s.coin_label || s.coin)} / USDT</strong>
-              <span class="muted">${firstLabel} | ${secondLabel}</span>
+              <span class="muted">${pricesLine}</span>
             </div>
-            <div class="row">
-              <span>${esc(s.route1_label)}:</span>
-              ${fmtSpread(s.route1_pct, s.route1_usdt)}
-            </div>
-            <div class="row" style="${(s.route3_label || dexLinks) ? '' : 'margin-bottom: 0;'}">
-              <span>${esc(s.route2_label)}:</span>
-              ${fmtSpread(s.route2_pct, s.route2_usdt)}
-            </div>
+            ${routeRow(s.route1_label, s.route1_pct, s.route1_usdt)}
+            ${routeRow(s.route2_label, s.route2_pct, s.route2_usdt)}
             ${thirdRow}
             ${dexLinks}
           </div>

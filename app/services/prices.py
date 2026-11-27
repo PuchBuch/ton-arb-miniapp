@@ -30,7 +30,15 @@ DEX_SUPPORTED_COINS = ["TON", "NOT", "DOGS", "HMSTR", "CATI", "X"]
 # Тикер монеты на Bybit/OKX, если он отличается от внутреннего имени.
 # TON переименован в GRAM: с 16–22.06.2026 пары TON сняты с Bybit/OKX, торгуются GRAMUSDT / GRAM-USDT.
 # В блокчейне актив прежний — нативный (STON.fi: тот же адрес EQAAAA…M9c, DeDust: type=native).
-CEX_SYMBOLS = {"TON": "GRAM"}
+# None — монета на Bybit/OKX не торгуется: X Empire там не найден (27.11.2026 нет ни X,
+# ни XEMPIRE-подобных тикеров; X* на OKX — токенизированные акции), поэтому X только DEX↔DEX.
+CEX_SYMBOLS = {"TON": "GRAM", "X": None}
+
+def is_cex_listed(coin: str) -> bool:
+    return CEX_SYMBOLS.get(coin, coin) is not None
+
+# Алерты считаются по ценам CEX — монеты без листинга для них недоступны
+ALERT_COINS = [c for c in ALL_COINS if is_cex_listed(c)]
 
 # Имя для интерфейса и сообщений бота
 COIN_LABELS = {"TON": "GRAM (ex-TON)"}
@@ -38,7 +46,7 @@ COIN_LABELS = {"TON": "GRAM (ex-TON)"}
 def coin_label(coin: str) -> str:
     return COIN_LABELS.get(coin, coin)
 
-_TARGET_SYMBOLS = {f"{CEX_SYMBOLS.get(c, c)}USDT": c for c in ALL_COINS}
+_TARGET_SYMBOLS = {f"{CEX_SYMBOLS.get(c, c)}USDT": c for c in ALL_COINS if is_cex_listed(c)}
 
 def _to_price(value) -> float | None:
     """Цена из тикера: пустая строка/0/мусор → None."""
@@ -445,17 +453,19 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
     route2_pct, route2_usdt = _profit_fields(profit_ston_cex, volume_usdt)
     route3_pct, route3_usdt = _profit_fields(profit_dex_to_dex, volume_usdt)
     cex_label = cex_name or "CEX"
+    # Монета без листинга на CEX (X): CEX-маршрутов нет вовсе (label = None), только DEX↔DEX
+    listed = is_cex_listed(coin)
     return {
         "type": "ton_dex",
         "coin": coin,
         "coin_label": coin_label(coin),
-        "cex_name": cex_label,
+        "cex_name": cex_label if listed else None,
         "cex_price": round(cex_quote["last"], 6) if cex_quote else None,
         "ston_price": round(volume_usdt / coins_from_ston, 6) if coins_from_ston else None,
-        "route1_label": f"{cex_label} → STON.fi",
+        "route1_label": f"{cex_label} → STON.fi" if listed else None,
         "route1_pct": route1_pct,
         "route1_usdt": route1_usdt,
-        "route2_label": f"STON.fi → {cex_label}",
+        "route2_label": f"STON.fi → {cex_label}" if listed else None,
         "route2_pct": route2_pct,
         "route2_usdt": route2_usdt,
         "route3_label": f"DEX ({dex_route})",

@@ -54,3 +54,32 @@ def test_gas_price_from_cex_gram_first():
 def test_ton_label():
     assert P.coin_label("TON") == "GRAM (ex-TON)"
     assert P.coin_label("NOT") == "NOT"
+
+
+# ---------- X Empire: только DEX↔DEX ----------
+
+def test_x_not_requested_on_cex():
+    assert not P.is_cex_listed("X")
+    assert "X" not in P._TARGET_SYMBOLS.values()
+    assert "X" not in P.ALERT_COINS
+
+
+def test_x_row_has_only_dex_route(monkeypatch):
+    async def ston(session, offer, ask, amount):
+        return amount * 0.01 if ask == "USDT" else amount / 0.01
+
+    monkeypatch.setattr(P, "simulate_stonfi", ston)
+    routes = {"X": [{"address": "x", "assets": ("X", "USDT"), "reserves": (1e8, 1e6), "fee": 0.0025}]}
+    r = asyncio.run(P._dex_coin_result(None, "X", None, None, routes, 1000.0, 1.0))
+    assert r["route1_label"] is None and r["route2_label"] is None and r["cex_name"] is None
+    assert r["route3_label"].startswith("DEX") and r["route3_pct"] is not None
+
+
+def test_listed_coin_without_quote_keeps_cex_rows(monkeypatch):
+    """Временное отсутствие котировки ≠ отсутствие листинга: строки остаются, «нет данных»."""
+    async def ston(session, offer, ask, amount):
+        return 1.0
+
+    monkeypatch.setattr(P, "simulate_stonfi", ston)
+    r = asyncio.run(P._dex_coin_result(None, "NOT", None, None, {}, 1000.0, 1.0))
+    assert r["route1_label"] == "CEX → STON.fi" and r["route1_pct"] is None

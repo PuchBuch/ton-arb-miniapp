@@ -12,7 +12,7 @@ from app.config import settings
 from app.bot import bot, dp
 from app.database import init_db, add_alert, get_user_alerts, delete_alert, MAX_ALERTS_PER_USER
 from app.security import verify_telegram_init_data
-from app.services.prices import ALL_COINS, coin_label, fetch_cex_prices, calculate_full_arbitrage
+from app.services.prices import ALERT_COINS, coin_label, fetch_cex_prices, calculate_full_arbitrage
 from app.services.alerts import process_price_alerts
 
 async def background_worker():
@@ -47,8 +47,9 @@ class CreateAlertBody(BaseModel):
     @classmethod
     def coin_supported(cls, v: str) -> str:
         v = v.strip().upper()
-        if v not in ALL_COINS:
-            raise ValueError(f"coin must be one of: {', '.join(ALL_COINS)}")
+        # только монеты с ценой на CEX: по остальным (X) алерт никогда бы не сработал
+        if v not in ALERT_COINS:
+            raise ValueError(f"coin must be one of: {', '.join(ALERT_COINS)}")
         return v
 
 @app.get("/", response_class=HTMLResponse)

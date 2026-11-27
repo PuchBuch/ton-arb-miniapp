@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from app.database import MAX_ALERTS_PER_USER, add_alert, get_user_alerts, init_db
 from app.main import CreateAlertBody
-from app.services.prices import ALL_COINS
+from app.services.prices import ALERT_COINS
 
 
 def body(**overrides):
@@ -36,7 +36,7 @@ def test_mins_out_of_range_rejected(mins):
         body(mins=mins)
 
 
-@pytest.mark.parametrize("coin", ALL_COINS)
+@pytest.mark.parametrize("coin", ALERT_COINS)
 def test_all_supported_coins_accepted(coin):
     assert body(coin=coin).coin == coin
 
@@ -45,7 +45,7 @@ def test_coin_normalized():
     assert body(coin="  not ").coin == "NOT"
 
 
-@pytest.mark.parametrize("coin", ["DOGE", "", "USDT", "TON; DROP TABLE alerts"])
+@pytest.mark.parametrize("coin", ["DOGE", "", "USDT", "X", "x", "TON; DROP TABLE alerts"])
 def test_unsupported_coin_rejected(coin):
     with pytest.raises(ValidationError):
         body(coin=coin)
