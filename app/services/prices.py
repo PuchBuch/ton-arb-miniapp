@@ -202,7 +202,7 @@ def build_dedust_routes(pools: list) -> dict:
             continue
         if r0 <= 0 or r1 <= 0:
             continue
-        p = {"assets": (c0, c1), "reserves": (r0, r1), "fee": fee}
+        p = {"address": pool.get("address"), "assets": (c0, c1), "reserves": (r0, r1), "fee": fee}
         for coin, quote in ((c0, c1), (c1, c0)):
             if quote in ("USDT", "TON") and coin != "USDT":
                 candidates.append((coin, quote, p))
@@ -230,35 +230,134 @@ def build_dedust_routes(pools: list) -> dict:
         routes[coin] = [p] if quote == "USDT" else [p, ton_usdt]
     return routes
 
+def parse_dedust_pools(raw: bytes) -> dict:
+    """JSON-ответ /v2/pools → маршруты. CPU-тяжёлое (~25 МБ), вызывается в отдельном потоке."""
+    return build_dedust_routes(json.loads(raw))
+
 async def fetch_dedust_rates(session: aiohttp.ClientSession) -> dict:
-    """Возвращает {coin: [pool, ...]} — путь пулов DeDust от coin к USDT."""
+    """Скачивает полный список пулов DeDust и возвращает {coin: [pool, ...]} (путь coin → USDT)."""
     try:
         # ответ ~25 МБ (≈50k пулов), поэтому таймаут больше, чем у остальных запросов
         async with session.get("https://api.dedust.io/v2/pools", timeout=30) as resp:
             if resp.status != 200:
+                logger.warning("DeDust /v2/pools: HTTP %s", resp.status)
                 return {}
-            pools = await resp.json(content_type=None)
-            return build_dedust_routes(pools)
-    except Exception as e:
-        print(f"DeDust fetch error: {e}")
+            raw = await resp.read()
+        # разбор и выбор пулов — вне event loop, чтобы не блокировать остальные запросы
+        return await asyncio.to_thread(parse_dedust_pools, raw)
+    except Exception:
+        logger.exception("DeDust /v2/pools fetch error")
     return {}
 
-# Маршруты DeDust не зависят от объёма, а ответ весит ~25 МБ — кэшируем их отдельно,
-# чтобы разные volume не качали /v2/pools каждый раз заново.
-DEDUST_TTL = 20.0
-_dedust_cache: tuple[float, dict] | None = None
-_dedust_lock = asyncio.Lock()
+# ---------- лёгкое обновление резервов выбранных пулов ----------
+
+TONCENTER_RUN_GET_METHOD = "https://toncenter.com/api/v2/runGetMethod"
+
+async def fetch_pool_reserves(session: aiohttp.ClientSession, address: str,
+                              api_key: str = "") -> tuple[int, int] | None:
+    """Резервы пула DeDust (сырые единицы) через get-метод контракта get_reserves.
+
+    Порядок резервов совпадает с порядком assets в ответе /v2/pools.
+    """
+    headers = {"X-API-Key": api_key} if api_key else {}
+    payload = {"address": address, "method": "get_reserves", "stack": []}
+    try:
+        async with session.post(TONCENTER_RUN_GET_METHOD, json=payload, headers=headers, timeout=5) as resp:
+            body = await resp.text()
+            if resp.status != 200:
+                logger.warning("toncenter get_reserves %s: HTTP %s, body: %s", address, resp.status, body[:300])
+                return None
+        result = json.loads(body)["result"]
+        if result.get("exit_code") != 0:
+            logger.warning("toncenter get_reserves %s: exit_code %s", address, result.get("exit_code"))
+            return None
+        (t0, v0), (t1, v1) = result["stack"][:2]
+        if t0 != "num" or t1 != "num":
+            return None
+        return int(v0, 16), int(v1, 16)
+    except Exception:
+        logger.exception("toncenter get_reserves %s error", address)
+    return None
+
+def apply_reserves(routes: dict, reserves_by_address: dict) -> dict:
+    """Новые маршруты с обновлёнными резервами; пулы без свежих данных остаются как были."""
+    updated = {}
+    for route in routes.values():
+        for pool in route:
+            addr = pool.get("address")
+            raw = reserves_by_address.get(addr)
+            if addr in updated or not raw:
+                continue
+            c0, c1 = pool["assets"]
+            r0, r1 = raw[0] / 10 ** DECIMALS[c0], raw[1] / 10 ** DECIMALS[c1]
+            if r0 > 0 and r1 > 0:
+                updated[addr] = {**pool, "reserves": (r0, r1)}
+    return {
+        coin: [updated.get(pool.get("address"), pool) for pool in route]
+        for coin, route in routes.items()
+    }
+
+async def refresh_reserves(session: aiohttp.ClientSession, routes: dict, api_key: str = "") -> dict:
+    addresses = list(dict.fromkeys(
+        pool["address"] for route in routes.values() for pool in route if pool.get("address")
+    ))
+    # без API-ключа toncenter пропускает ~1 запрос/с — идём последовательно с паузой
+    delay = 0.15 if api_key else 1.1
+    reserves = {}
+    for i, addr in enumerate(addresses):
+        if i:
+            await asyncio.sleep(delay)
+        raw = await fetch_pool_reserves(session, addr, api_key)
+        if raw:
+            reserves[addr] = raw
+    if len(reserves) < len(addresses):
+        logger.warning("DeDust reserves: обновлено %d из %d пулов", len(reserves), len(addresses))
+    return apply_reserves(routes, reserves)
+
+# Список пулов (25 МБ) — раз в час; резервы выбранных пулов — раз в 20 с лёгкими запросами.
+POOL_LIST_TTL = 3600.0
+POOL_LIST_RETRY = 60.0  # после неудачной загрузки списка
+RESERVES_TTL = 20.0
+
+_dedust_state = {"routes": {}, "list_ts": float("-inf"), "reserves_ts": float("-inf")}
+_dedust_list_lock = asyncio.Lock()
+_reserves_task: asyncio.Task | None = None
+
+def _toncenter_api_key() -> str:
+    from app.config import settings  # локальный импорт: prices не зависит от конфигурации при импорте
+    return getattr(settings, "TONCENTER_API_KEY", "") or ""
+
+async def _reserves_job() -> None:
+    routes_before = _dedust_state["routes"]
+    _dedust_state["reserves_ts"] = time.monotonic()
+    # своя сессия: сессия запроса закроется раньше, чем закончится фоновое обновление
+    async with aiohttp.ClientSession() as session:
+        routes = await refresh_reserves(session, routes_before, _toncenter_api_key())
+    if _dedust_state["routes"] is routes_before:  # список за это время не перезагружался
+        _dedust_state["routes"] = routes
+
+def _schedule_reserves_refresh() -> None:
+    global _reserves_task
+    if _reserves_task is None or _reserves_task.done():
+        _reserves_task = asyncio.create_task(_reserves_job())
 
 async def get_dedust_routes(session: aiohttp.ClientSession) -> dict:
-    global _dedust_cache
-    async with _dedust_lock:
-        now = time.monotonic()
-        if _dedust_cache and now - _dedust_cache[0] < DEDUST_TTL:
-            return _dedust_cache[1]
-        routes = await fetch_dedust_rates(session)
-        if routes:  # пустой результат (ошибка сети) не кэшируем
-            _dedust_cache = (now, routes)
-        return routes
+    """Маршруты DeDust. Резервы обновляются в фоне: запрос получает последние известные."""
+    if time.monotonic() - _dedust_state["list_ts"] >= POOL_LIST_TTL:
+        async with _dedust_list_lock:
+            now = time.monotonic()
+            if now - _dedust_state["list_ts"] >= POOL_LIST_TTL:
+                routes = await fetch_dedust_rates(session)
+                if routes:
+                    _dedust_state.update(routes=routes, list_ts=now, reserves_ts=now)
+                else:
+                    # не перекачивать 25 МБ на каждый запрос, если DeDust недоступен
+                    _dedust_state["list_ts"] = now - POOL_LIST_TTL + POOL_LIST_RETRY
+                return _dedust_state["routes"]
+
+    if _dedust_state["routes"] and time.monotonic() - _dedust_state["reserves_ts"] >= RESERVES_TTL:
+        _schedule_reserves_refresh()
+    return _dedust_state["routes"]
 
 GAS_USDT = 0.35
 CEX_FEE = 0.001
