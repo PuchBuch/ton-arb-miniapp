@@ -1,4 +1,5 @@
 import asyncio
+import time
 from contextlib import asynccontextmanager
 import aiohttp
 from fastapi import FastAPI, Header, HTTPException
@@ -53,12 +54,40 @@ async def serve_tonconnect_manifest():
         "iconUrl": "https://ton.org/download/ton_symbol.png"
     })
 
+SPREADS_TTL = 20.0
+_spreads_cache: dict[float, tuple[float, list]] = {}
+_spreads_locks: dict[float, asyncio.Lock] = {}
+
+def _prune_spreads_cache(now: float) -> None:
+    # volume — произвольное число, поэтому истёкшие ключи удаляем, чтобы кэш не рос бесконечно
+    for key in [k for k, (ts, _) in _spreads_cache.items() if now - ts >= SPREADS_TTL]:
+        _spreads_cache.pop(key, None)
+        lock = _spreads_locks.get(key)
+        if lock is not None and not lock.locked():
+            _spreads_locks.pop(key, None)
+
 @app.get("/api/spreads")
-async def api_spreads(volume: float = 1000.0):
-    if volume <= 0 or volume > 1_000_000:
+async def api_spreads(volume: float = 1000.0, x_telegram_init_data: str = Header(default="")):
+    verify_telegram_init_data(x_telegram_init_data)
+    if not (0 < volume <= 1_000_000):  # `not` ловит и NaN
         raise HTTPException(status_code=400, detail="Invalid volume")
-    async with aiohttp.ClientSession() as session:
-        spreads = await calculate_full_arbitrage(session, volume_usdt=volume)
+
+    key = round(volume, 2)
+    now = time.monotonic()
+    _prune_spreads_cache(now)
+    cached = _spreads_cache.get(key)
+    if cached and now - cached[0] < SPREADS_TTL:
+        return {"spreads": cached[1]}
+
+    # Один расчёт на объём: параллельные запросы ждут его, а не дублируют
+    lock = _spreads_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        cached = _spreads_cache.get(key)
+        if cached and time.monotonic() - cached[0] < SPREADS_TTL:
+            return {"spreads": cached[1]}
+        async with aiohttp.ClientSession() as session:
+            spreads = await calculate_full_arbitrage(session, volume_usdt=key)
+        _spreads_cache[key] = (time.monotonic(), spreads)
         return {"spreads": spreads}
 
 @app.get("/api/alerts")

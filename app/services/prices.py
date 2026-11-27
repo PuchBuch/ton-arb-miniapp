@@ -1,5 +1,7 @@
+import asyncio
 import base64
 import binascii
+import time
 
 import aiohttp
 
@@ -21,27 +23,37 @@ DECIMALS = {
 ALL_COINS = ["TON", "NOT", "DOGS", "HMSTR", "CATI", "X", "BTC", "ETH", "SOL"]
 DEX_SUPPORTED_COINS = ["TON", "NOT", "DOGS", "HMSTR", "CATI", "X"]
 
-async def fetch_cex_prices(session: aiohttp.ClientSession) -> dict:
-    prices = {"bybit": {}, "okx": {}}
-    target_symbols = {f"{c}USDT": c for c in ALL_COINS}
+_TARGET_SYMBOLS = {f"{c}USDT": c for c in ALL_COINS}
 
+async def _fetch_bybit(session: aiohttp.ClientSession) -> dict:
+    prices = {}
     try:
         async with session.get("https://api.bybit.com/v5/market/tickers?category=spot", timeout=5) as resp:
             data = await resp.json()
             for item in data.get("result", {}).get("list", []):
                 sym = item["symbol"]
-                if sym in target_symbols:
-                    prices["bybit"][target_symbols[sym]] = float(item["lastPrice"])
+                if sym in _TARGET_SYMBOLS:
+                    prices[_TARGET_SYMBOLS[sym]] = float(item["lastPrice"])
+    except Exception as e:
+        print(f"Bybit fetch error: {e}")
+    return prices
 
+async def _fetch_okx(session: aiohttp.ClientSession) -> dict:
+    prices = {}
+    try:
         async with session.get("https://www.okx.com/api/v5/market/tickers?instType=SPOT", timeout=5) as resp:
             data = await resp.json()
             for item in data.get("data", []):
                 inst_id = item["instId"].replace("-", "")
-                if inst_id in target_symbols:
-                    prices["okx"][target_symbols[inst_id]] = float(item["last"])
+                if inst_id in _TARGET_SYMBOLS:
+                    prices[_TARGET_SYMBOLS[inst_id]] = float(item["last"])
     except Exception as e:
-        print(f"CEX fetch error: {e}")
+        print(f"OKX fetch error: {e}")
     return prices
+
+async def fetch_cex_prices(session: aiohttp.ClientSession) -> dict:
+    bybit, okx = await asyncio.gather(_fetch_bybit(session), _fetch_okx(session))
+    return {"bybit": bybit, "okx": okx}
 
 async def simulate_stonfi(session: aiohttp.ClientSession, offer_coin: str, ask_coin: str, amount: float) -> float:
     if amount <= 0 or offer_coin not in TON_JETTONS or ask_coin not in TON_JETTONS:
@@ -192,85 +204,114 @@ async def fetch_dedust_rates(session: aiohttp.ClientSession) -> dict:
         print(f"DeDust fetch error: {e}")
     return {}
 
+# Маршруты DeDust не зависят от объёма, а ответ весит ~25 МБ — кэшируем их отдельно,
+# чтобы разные volume не качали /v2/pools каждый раз заново.
+DEDUST_TTL = 20.0
+_dedust_cache: tuple[float, dict] | None = None
+_dedust_lock = asyncio.Lock()
+
+async def get_dedust_routes(session: aiohttp.ClientSession) -> dict:
+    global _dedust_cache
+    async with _dedust_lock:
+        now = time.monotonic()
+        if _dedust_cache and now - _dedust_cache[0] < DEDUST_TTL:
+            return _dedust_cache[1]
+        routes = await fetch_dedust_rates(session)
+        if routes:  # пустой результат (ошибка сети) не кэшируем
+            _dedust_cache = (now, routes)
+        return routes
+
+GAS_USDT = 0.35
+CEX_FEE = 0.001
+WITHDRAW_FEE = 0.25
+
+async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: str, cex_p: float,
+                           dedust_routes: dict, volume_usdt: float) -> dict:
+    coins_from_cex = (volume_usdt * (1 - CEX_FEE) - WITHDRAW_FEE) / cex_p
+    # Независимые симуляции STON.fi — параллельно
+    usdt_ston, coins_from_ston = await asyncio.gather(
+        simulate_stonfi(session, coin, "USDT", coins_from_cex),
+        simulate_stonfi(session, "USDT", coin, volume_usdt - GAS_USDT),
+    )
+    profit_cex_ston = (usdt_ston - GAS_USDT) - volume_usdt if usdt_ston else -volume_usdt
+
+    usdt_cex = (coins_from_ston * cex_p) * (1 - CEX_FEE)
+    profit_ston_cex = usdt_cex - volume_usdt if coins_from_ston else -volume_usdt
+
+    profit_dex_to_dex = 0.0
+    dex_route = "STON.fi ↔ DeDust"
+    if dedust_routes.get(coin) and coins_from_ston > 0:
+        # Продажа на DeDust по x*y=k с комиссией пула (учитывает price impact)
+        usdt_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "sell"), coin, coins_from_ston)
+        p1 = (usdt_dedust - GAS_USDT) - volume_usdt
+        coins_from_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "buy"), "USDT", volume_usdt - GAS_USDT)
+        usdt_back_ston = await simulate_stonfi(session, coin, "USDT", coins_from_dedust)
+        p2 = (usdt_back_ston - GAS_USDT) - volume_usdt if usdt_back_ston else -999
+        if p1 >= p2:
+            profit_dex_to_dex, dex_route = p1, "STON.fi → DeDust"
+        else:
+            profit_dex_to_dex, dex_route = p2, "DeDust → STON.fi"
+
+    return {
+        "type": "ton_dex",
+        "coin": coin,
+        "cex_name": cex_name,
+        "cex_price": round(cex_p, 6),
+        "ston_price": round(volume_usdt / coins_from_ston, 6) if coins_from_ston else 0,
+        "route1_label": f"{cex_name} → STON.fi",
+        "route1_pct": round((profit_cex_ston / volume_usdt) * 100, 2),
+        "route1_usdt": round(profit_cex_ston, 2),
+        "route2_label": f"STON.fi → {cex_name}",
+        "route2_pct": round((profit_ston_cex / volume_usdt) * 100, 2),
+        "route2_usdt": round(profit_ston_cex, 2),
+        "route3_label": f"DEX ({dex_route})",
+        "route3_pct": round((profit_dex_to_dex / volume_usdt) * 100, 2),
+        "route3_usdt": round(profit_dex_to_dex, 2),
+    }
+
+def _cex_cex_result(coin: str, bybit_p: float, okx_p: float, volume_usdt: float) -> dict:
+    coins_b = (volume_usdt * (1 - CEX_FEE) - 1.0) / bybit_p
+    profit_b_to_o = (coins_b * okx_p * (1 - CEX_FEE)) - volume_usdt
+    coins_o = (volume_usdt * (1 - CEX_FEE) - 1.0) / okx_p
+    profit_o_to_b = (coins_o * bybit_p * (1 - CEX_FEE)) - volume_usdt
+    return {
+        "type": "cex_cex",
+        "coin": coin,
+        "cex_name": "Bybit / OKX",
+        "cex_price": round(bybit_p, 2),
+        "ston_price": round(okx_p, 2),
+        "route1_label": "Bybit → OKX",
+        "route1_pct": round((profit_b_to_o / volume_usdt) * 100, 2),
+        "route1_usdt": round(profit_b_to_o, 2),
+        "route2_label": "OKX → Bybit",
+        "route2_pct": round((profit_o_to_b / volume_usdt) * 100, 2),
+        "route2_usdt": round(profit_o_to_b, 2),
+        "route3_label": None,
+        "route3_pct": 0,
+        "route3_usdt": 0,
+    }
+
 async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: float = 1000.0) -> list:
-    cex_prices = await fetch_cex_prices(session)
-    dedust_routes = await fetch_dedust_rates(session)
+    cex_prices, dedust_routes = await asyncio.gather(
+        fetch_cex_prices(session),
+        get_dedust_routes(session),
+    )
 
-    results = []
-    gas_usdt = 0.35
-    cex_fee = 0.001
-    withdraw_fee = 0.25
-
+    tasks = []
     for coin in ALL_COINS:
         bybit_p = cex_prices.get("bybit", {}).get(coin)
         okx_p = cex_prices.get("okx", {}).get(coin)
         if not bybit_p and not okx_p:
             continue
-
         if coin in DEX_SUPPORTED_COINS:
             cex_p = bybit_p or okx_p
             cex_name = "Bybit" if bybit_p else "OKX"
-
-            coins_from_cex = (volume_usdt * (1 - cex_fee) - withdraw_fee) / cex_p
-            usdt_ston = await simulate_stonfi(session, coin, "USDT", coins_from_cex)
-            profit_cex_ston = (usdt_ston - gas_usdt) - volume_usdt if usdt_ston else -volume_usdt
-
-            coins_from_ston = await simulate_stonfi(session, "USDT", coin, volume_usdt - gas_usdt)
-            usdt_cex = (coins_from_ston * cex_p) * (1 - cex_fee)
-            profit_ston_cex = usdt_cex - volume_usdt if coins_from_ston else -volume_usdt
-
-            profit_dex_to_dex = 0.0
-            dex_route = "STON.fi ↔ DeDust"
-            if dedust_routes.get(coin) and coins_from_ston > 0:
-                # Продажа на DeDust по x*y=k с комиссией пула (учитывает price impact)
-                usdt_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "sell"), coin, coins_from_ston)
-                p1 = (usdt_dedust - gas_usdt) - volume_usdt
-                coins_from_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "buy"), "USDT", volume_usdt - gas_usdt)
-                usdt_back_ston = await simulate_stonfi(session, coin, "USDT", coins_from_dedust)
-                p2 = (usdt_back_ston - gas_usdt) - volume_usdt if usdt_back_ston else -999
-                if p1 >= p2:
-                    profit_dex_to_dex, dex_route = p1, "STON.fi → DeDust"
-                else:
-                    profit_dex_to_dex, dex_route = p2, "DeDust → STON.fi"
-
-            results.append({
-                "type": "ton_dex",
-                "coin": coin,
-                "cex_name": cex_name,
-                "cex_price": round(cex_p, 6),
-                "ston_price": round(volume_usdt / coins_from_ston, 6) if coins_from_ston else 0,
-                "route1_label": f"{cex_name} → STON.fi",
-                "route1_pct": round((profit_cex_ston / volume_usdt) * 100, 2),
-                "route1_usdt": round(profit_cex_ston, 2),
-                "route2_label": f"STON.fi → {cex_name}",
-                "route2_pct": round((profit_ston_cex / volume_usdt) * 100, 2),
-                "route2_usdt": round(profit_ston_cex, 2),
-                "route3_label": f"DEX ({dex_route})",
-                "route3_pct": round((profit_dex_to_dex / volume_usdt) * 100, 2),
-                "route3_usdt": round(profit_dex_to_dex, 2),
-            })
-
+            tasks.append(_dex_coin_result(session, coin, cex_name, cex_p, dedust_routes, volume_usdt))
         elif bybit_p and okx_p:
-            coins_b = (volume_usdt * (1 - cex_fee) - 1.0) / bybit_p
-            profit_b_to_o = (coins_b * okx_p * (1 - cex_fee)) - volume_usdt
-            coins_o = (volume_usdt * (1 - cex_fee) - 1.0) / okx_p
-            profit_o_to_b = (coins_o * bybit_p * (1 - cex_fee)) - volume_usdt
+            tasks.append(_as_coro(_cex_cex_result(coin, bybit_p, okx_p, volume_usdt)))
 
-            results.append({
-                "type": "cex_cex",
-                "coin": coin,
-                "cex_name": "Bybit / OKX",
-                "cex_price": round(bybit_p, 2),
-                "ston_price": round(okx_p, 2),
-                "route1_label": "Bybit → OKX",
-                "route1_pct": round((profit_b_to_o / volume_usdt) * 100, 2),
-                "route1_usdt": round(profit_b_to_o, 2),
-                "route2_label": "OKX → Bybit",
-                "route2_pct": round((profit_o_to_b / volume_usdt) * 100, 2),
-                "route2_usdt": round(profit_o_to_b, 2),
-                "route3_label": None,
-                "route3_pct": 0,
-                "route3_usdt": 0,
-            })
+    # gather сохраняет порядок — результаты идут в порядке ALL_COINS
+    return list(await asyncio.gather(*tasks))
 
-    return results
+async def _as_coro(value):
+    return value

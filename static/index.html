@@ -239,10 +239,15 @@
     async function loadSpreads() {
       const vol = document.getElementById('volumeInput').value || 1000;
       const container = document.getElementById('spreadsContainer');
+      if (!tg.initData) {
+        container.innerHTML = '<div class="card muted">Откройте приложение через бота в Telegram.</div>';
+        return;
+      }
       container.innerHTML = '<div class="card muted">Симуляция пулов STON.fi и DeDust...</div>';
 
       try {
-        const res = await fetch(`/api/spreads?volume=${vol}`);
+        const res = await fetch(`/api/spreads?volume=${encodeURIComponent(vol)}`, { headers: authHeaders() });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         cachedSpreads = data.spreads || [];
         renderSpreads();
