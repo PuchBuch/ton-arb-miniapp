@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TON Wallet Arbitrage & Alerts</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://unpkg.com/@tonconnect/ui@latest/dist/tonconnect-ui.min.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background-color: var(--tg-theme-bg-color, #181818);
+      color: var(--tg-theme-text-color, #ffffff);
+      margin: 0;
+      padding: 14px;
+    }
+    .card {
+      background-color: var(--tg-theme-secondary-bg-color, #242424);
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    h2 { font-size: 15px; margin: 0 0 10px 0; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 13px; }
+    input, select, button {
+      background: var(--tg-theme-bg-color, #181818);
+      color: var(--tg-theme-text-color, #fff);
+      border: 1px solid #3a3a3c;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    button.primary {
+      background: var(--tg-theme-button-color, #2ea6ff);
+      color: var(--tg-theme-button-text-color, #fff);
+      border: none;
+      font-weight: 600;
+      cursor: pointer;
+      width: 100%;
+    }
+    button.del-btn {
+      background: #ff3b3022;
+      color: #ff453a;
+      border: 1px solid #ff453a55;
+      padding: 4px 8px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+    .tab {
+      flex: 1;
+      text-align: center;
+      padding: 7px;
+      border-radius: 8px;
+      background: var(--tg-theme-secondary-bg-color, #242424);
+      font-size: 12px;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .tab.active {
+      border-color: var(--tg-theme-button-color, #2ea6ff);
+      font-weight: 600;
+    }
+    .pos { color: #34c759; font-weight: 600; }
+    .neg { color: #ff453a; }
+    .muted { color: var(--tg-theme-hint-color, #8e8e93); font-size: 12px; }
+    .disclaimer {
+      font-size: 11px;
+      color: var(--tg-theme-hint-color, #8e8e93);
+      line-height: 1.4;
+      margin-top: 14px;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- TON Connect Wallet Header -->
+  <div class="card" style="display: flex; justify-content: space-between; align-items: center;">
+    <div>
+      <div style="font-weight: 600; font-size: 14px;">TON Space / Wallet</div>
+      <div id="walletBalance" class="muted">Кошелек не подключен</div>
+    </div>
+    <div id="ton-connect-btn"></div>
+  </div>
+
+  <!-- Калькулятор объема -->
+  <div class="card">
+    <h2>⚖️ Арбитражный калькулятор (CEX и TON DEX)</h2>
+    <div class="row">
+      <span>Объем входа (USDT):</span>
+      <input type="number" id="volumeInput" value="1000" min="10" step="100" style="width: 110px;" />
+    </div>
+    <button class="primary" onclick="loadSpreads()">Рассчитать спред с учетом газа</button>
+  </div>
+
+  <!-- Фильтры категорий -->
+  <div class="tabs">
+    <div class="tab active" onclick="setFilter('all', this)">Все (9)</div>
+    <div class="tab" onclick="setFilter('ton_dex', this)">TON DEX</div>
+    <div class="tab" onclick="setFilter('cex_cex', this)">ТОП-крипта</div>
+  </div>
+
+  <!-- Список спредов -->
+  <div id="spreadsContainer"><div class="card muted">Загрузка котировок...</div></div>
+
+  <!-- Настройка алертов -->
+  <div class="card">
+    <h2>🔔 Трекер скачков курса (±X% за N мин)</h2>
+    <div class="row">
+      <select id="alertCoin">
+        <option value="TON">TON</option>
+        <option value="NOT">NOT</option>
+        <option value="DOGS">DOGS</option>
+        <option value="HMSTR">HMSTR</option>
+        <option value="CATI">CATI</option>
+        <option value="X">X (X Empire)</option>
+        <option value="BTC">BTC</option>
+        <option value="ETH">ETH</option>
+        <option value="SOL">SOL</option>
+      </select>
+      <input type="number" id="alertPct" value="2.5" step="0.5" style="width: 65px;" /> %
+      <span>за</span>
+      <input type="number" id="alertMins" value="15" min="1" style="width: 55px;" /> мин
+    </div>
+    <button class="primary" onclick="createAlert()">Добавить уведомление</button>
+    <div id="alertsList" style="margin-top: 12px;"></div>
+  </div>
+
+  <div class="disclaimer">
+    Информационно-аналитический сервис (Marktdaten-Aggregator / Keine Anlageberatung). Подключение кошелька работает в режиме чтения публичного баланса (Read-Only). Расчеты учитывают комиссии бирж, пулов STON.fi / DeDust и газ сети TON, но не гарантируют фиксацию прибыли из-за волатильности.
+  </div>
+
+  <script>
+    const tg = window.Telegram.WebApp;
+    tg.expand();
+
+    let cachedSpreads = [];
+    let currentFilter = 'all';
+
+    // Инициализация TON Connect UI
+    const tonConnectUI = new TON_CONNECT_UI.TonConnectUI({
+      manifestUrl: `${window.location.origin}/tonconnect-manifest.json`,
+      buttonRootId: 'ton-connect-btn'
+    });
+
+    const botUser = "__BOT_USERNAME__";
+    if (botUser && botUser !== "YOUR_BOT_USERNAME_WITHOUT_AT") {
+      tonConnectUI.uiOptions = { twaReturnUrl: `https://t.me/${botUser}` };
+    }
+
+    tonConnectUI.onStatusChange(async (wallet) => {
+      const balEl = document.getElementById('walletBalance');
+      if (!wallet) {
+        balEl.innerText = 'Кошелек не подключен';
+        return;
+      }
+      try {
+        const rawAddress = wallet.account.address;
+        const resp = await fetch(`https://toncenter.com/api/v2/getAddressBalance?address=${rawAddress}`);
+        const data = await resp.json();
+        if (data.ok) {
+          const tonBalance = (parseInt(data.result) / 1e9).toFixed(2);
+          balEl.innerHTML = `Баланс: <b style="color: #34c759;">${tonBalance} TON</b>`;
+        } else {
+          balEl.innerText = 'Кошелек подключен';
+        }
+      } catch (e) {
+        balEl.innerText = 'Кошелек подключен';
+      }
+    });
+
+    function authHeaders() {
+      return {
+        'Content-Type': 'application/json',
+        'X-Telegram-Init-Data': tg.initData || ''
+      };
+    }
+
+    function fmtSpread(pct, usdt) {
+      const cls = pct > 0 ? 'pos' : 'neg';
+      const sign = pct > 0 ? '+' : '';
+      return `<span class="${cls}">${sign}${pct}% (${sign}${usdt} $)</span>`;
+    }
+
+    function setFilter(type, el) {
+      currentFilter = type;
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      el.classList.add('active');
+      renderSpreads();
+    }
+
+    function renderSpreads() {
+      const container = document.getElementById('spreadsContainer');
+      const items = currentFilter === 'all'
+        ? cachedSpreads
+        : cachedSpreads.filter(s => s.type === currentFilter);
+
+      if (!items.length) {
+        container.innerHTML = '<div class="card muted">Нет данных для выбранной категории.</div>';
+        return;
+      }
+
+      container.innerHTML = '';
+      items.forEach(s => {
+        const secondLabel = s.type === 'ton_dex' ? `STON: $${s.ston_price}` : `OKX: $${s.ston_price}`;
+        const firstLabel = s.type === 'ton_dex' ? `${s.cex_name}: $${s.cex_price}` : `Bybit: $${s.cex_price}`;
+        const thirdRow = s.route3_label ? `
+          <div class="row">
+            <span>${s.route3_label}:</span>
+            ${fmtSpread(s.route3_pct, s.route3_usdt)}
+          </div>` : '';
+        const dexLinks = s.type === 'ton_dex' ? `
+          <div class="row" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #333; margin-bottom: 0;">
+            <a href="https://app.ston.fi/swap?chartVisible=false&ft=USDT&tt=${s.coin}" target="_blank" style="color: #2ea6ff; text-decoration: none; font-weight: 600;">↗ STON.fi</a>
+            <a href="https://dedust.io/swap/USDT/${s.coin}" target="_blank" style="color: #2ea6ff; text-decoration: none; font-weight: 600;">↗ DeDust</a>
+          </div>` : '';
+
+        container.innerHTML += `
+          <div class="card">
+            <div class="row">
+              <strong>${s.coin} / USDT</strong>
+              <span class="muted">${firstLabel} | ${secondLabel}</span>
+            </div>
+            <div class="row">
+              <span>${s.route1_label}:</span>
+              ${fmtSpread(s.route1_pct, s.route1_usdt)}
+            </div>
+            <div class="row" style="${(s.route3_label || dexLinks) ? '' : 'margin-bottom: 0;'}">
+              <span>${s.route2_label}:</span>
+              ${fmtSpread(s.route2_pct, s.route2_usdt)}
+            </div>
+            ${thirdRow}
+            ${dexLinks}
+          </div>
+        `;
+      });
+    }
+
+    async function loadSpreads() {
+      const vol = document.getElementById('volumeInput').value || 1000;
+      const container = document.getElementById('spreadsContainer');
+      container.innerHTML = '<div class="card muted">Симуляция пулов STON.fi и DeDust...</div>';
+
+      try {
+        const res = await fetch(`/api/spreads?volume=${vol}`);
+        const data = await res.json();
+        cachedSpreads = data.spreads || [];
+        renderSpreads();
+      } catch (e) {
+        container.innerHTML = '<div class="card neg">Ошибка загрузки данных</div>';
+      }
+    }
+
+    async function loadAlerts() {
+      if (!tg.initData) return;
+      try {
+        const res = await fetch('/api/alerts', { headers: authHeaders() });
+        const data = await res.json();
+        const list = document.getElementById('alertsList');
+        if (!data.alerts.length) {
+          list.innerHTML = '<div class="muted">Активных уведомлений пока нет.</div>';
+          return;
+        }
+        list.innerHTML = data.alerts.map(a => `
+          <div class="row" style="border-top: 1px solid #333; padding-top: 8px;">
+            <span><b>${a.coin}</b>: движение ±${a.pct}% за ${a.mins} мин</span>
+            <button class="del-btn" onclick="deleteAlert(${a.id})">Удалить</button>
+          </div>
+        `).join('');
+      } catch (e) {}
+    }
+
+    async function createAlert() {
+      if (!tg.initData) {
+        tg.showAlert('Откройте приложение через бота в Telegram.');
+        return;
+      }
+      const payload = {
+        coin: document.getElementById('alertCoin').value,
+        pct: parseFloat(document.getElementById('alertPct').value),
+        mins: parseInt(document.getElementById('alertMins').value)
+      };
+      const res = await fetch('/api/alerts', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        loadAlerts();
+        tg.HapticFeedback.notificationOccurred('success');
+      }
+    }
+
+    async function deleteAlert(id) {
+      await fetch(`/api/alerts/${id}`, { method: 'DELETE', headers: authHeaders() });
+      loadAlerts();
+    }
+
+    loadSpreads();
+    loadAlerts();
+  </script>
+</body>
+</html>

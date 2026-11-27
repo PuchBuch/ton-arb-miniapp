@@ -1,0 +1,80 @@
+import asyncio
+from contextlib import asynccontextmanager
+import aiohttp
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+from app.config import settings
+from app.bot import bot, dp
+from app.database import init_db, add_alert, get_user_alerts, delete_alert
+from app.security import verify_telegram_init_data
+from app.services.prices import fetch_cex_prices, calculate_full_arbitrage
+from app.services.alerts import process_price_alerts
+
+async def background_worker():
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                cex = await fetch_cex_prices(session)
+                await process_price_alerts(bot, cex)
+            except Exception as e:
+                print(f"Worker error: {e}")
+            await asyncio.sleep(15)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    worker_task = asyncio.create_task(background_worker())
+    bot_task = asyncio.create_task(dp.start_polling(bot))
+    yield
+    worker_task.cancel()
+    bot_task.cancel()
+    await bot.session.close()
+
+app = FastAPI(lifespan=lifespan)
+
+class CreateAlertBody(BaseModel):
+    coin: str
+    pct: float
+    mins: int
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_index():
+    with open("static/index.html", "r", encoding="utf-8") as f:
+        html = f.read()
+    return html.replace("__BOT_USERNAME__", settings.BOT_USERNAME)
+
+@app.get("/tonconnect-manifest.json")
+async def serve_tonconnect_manifest():
+    return JSONResponse({
+        "url": settings.WEBAPP_URL,
+        "name": "TON Wallet Arbitrage & Alerts",
+        "iconUrl": "https://ton.org/download/ton_symbol.png"
+    })
+
+@app.get("/api/spreads")
+async def api_spreads(volume: float = 1000.0):
+    if volume <= 0 or volume > 1_000_000:
+        raise HTTPException(status_code=400, detail="Invalid volume")
+    async with aiohttp.ClientSession() as session:
+        spreads = await calculate_full_arbitrage(session, volume_usdt=volume)
+        return {"spreads": spreads}
+
+@app.get("/api/alerts")
+async def api_list_alerts(x_telegram_init_data: str = Header(default="")):
+    user = verify_telegram_init_data(x_telegram_init_data)
+    alerts = await get_user_alerts(user["id"])
+    return {"alerts": alerts}
+
+@app.post("/api/alerts")
+async def api_create_alert(body: CreateAlertBody, x_telegram_init_data: str = Header(default="")):
+    user = verify_telegram_init_data(x_telegram_init_data)
+    await add_alert(user["id"], body.coin, body.pct, body.mins)
+    return {"status": "ok"}
+
+@app.delete("/api/alerts/{alert_id}")
+async def api_delete_alert(alert_id: int, x_telegram_init_data: str = Header(default="")):
+    user = verify_telegram_init_data(x_telegram_init_data)
+    await delete_alert(alert_id, user["id"])
+    return {"status": "ok"}
