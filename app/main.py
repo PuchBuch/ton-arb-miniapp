@@ -1,4 +1,5 @@
 import asyncio
+import math
 import time
 from contextlib import asynccontextmanager
 import aiohttp
@@ -64,8 +65,13 @@ async def serve_tonconnect_manifest():
     })
 
 SPREADS_TTL = 20.0
-_spreads_cache: dict[float, tuple[float, list]] = {}
-_spreads_locks: dict[float, asyncio.Lock] = {}
+VOLUME_STEP = 50
+_spreads_cache: dict[int, tuple[float, list]] = {}
+_spreads_locks: dict[int, asyncio.Lock] = {}
+
+def cache_volume(volume: float) -> int:
+    """Объём для расчёта и ключа кэша: ближайшее кратное 50 USDT (половина — вверх), минимум 50."""
+    return max(VOLUME_STEP, math.floor(volume / VOLUME_STEP + 0.5) * VOLUME_STEP)
 
 def _prune_spreads_cache(now: float) -> None:
     # volume — произвольное число, поэтому истёкшие ключи удаляем, чтобы кэш не рос бесконечно
@@ -81,23 +87,24 @@ async def api_spreads(volume: float = 1000.0, x_telegram_init_data: str = Header
     if not (0 < volume <= 1_000_000):  # `not` ловит и NaN
         raise HTTPException(status_code=400, detail="Invalid volume")
 
-    key = round(volume, 2)
+    # Округление до 50 USDT: близкие объёмы делят один расчёт и одну запись кэша
+    key = cache_volume(volume)
     now = time.monotonic()
     _prune_spreads_cache(now)
     cached = _spreads_cache.get(key)
     if cached and now - cached[0] < SPREADS_TTL:
-        return {"spreads": cached[1]}
+        return {"spreads": cached[1], "volume": key}
 
     # Один расчёт на объём: параллельные запросы ждут его, а не дублируют
     lock = _spreads_locks.setdefault(key, asyncio.Lock())
     async with lock:
         cached = _spreads_cache.get(key)
         if cached and time.monotonic() - cached[0] < SPREADS_TTL:
-            return {"spreads": cached[1]}
+            return {"spreads": cached[1], "volume": key}
         async with aiohttp.ClientSession() as session:
-            spreads = await calculate_full_arbitrage(session, volume_usdt=key)
+            spreads = await calculate_full_arbitrage(session, volume_usdt=float(key))
         _spreads_cache[key] = (time.monotonic(), spreads)
-        return {"spreads": spreads}
+        return {"spreads": spreads, "volume": key}
 
 @app.get("/api/alerts")
 async def api_list_alerts(x_telegram_init_data: str = Header(default="")):
