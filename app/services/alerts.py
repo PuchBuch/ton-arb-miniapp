@@ -7,20 +7,30 @@ from app.config import settings
 from app.database import get_all_alerts, update_last_alert
 from app.services.prices import ALL_COINS
 
+# coin -> deque[(ts, price, source)]
 price_history: Dict[str, deque] = {coin: deque(maxlen=720) for coin in ALL_COINS}
+
+def pick_prices(cex_prices: dict) -> dict:
+    """{coin: (price, source)}: Bybit, а если монеты там нет — OKX как запасной источник."""
+    prices = {}
+    for source in ("okx", "bybit"):  # bybit последним — он перезаписывает okx
+        for coin, quote in cex_prices.get(source, {}).items():
+            if quote and quote.get("last"):
+                prices[coin] = (quote["last"], source)
+    return prices
 
 async def process_price_alerts(bot: Bot, cex_prices: dict):
     now = time.time()
-    bybit = {coin: q["last"] for coin, q in cex_prices.get("bybit", {}).items()}
+    prices = pick_prices(cex_prices)
 
-    for coin, current_price in bybit.items():
+    for coin, (price, source) in prices.items():
         if coin in price_history:
-            price_history[coin].append((now, current_price))
+            price_history[coin].append((now, price, source))
 
     alerts = await get_all_alerts()
     for alert in alerts:
         coin = alert["coin"]
-        current_price = bybit.get(coin)
+        current_price, current_source = prices.get(coin, (None, None))
         if not current_price or coin not in price_history:
             continue
 
@@ -28,7 +38,11 @@ async def process_price_alerts(bot: Bot, cex_prices: dict):
             continue
 
         target_ts = now - (alert["mins"] * 60)
-        past_candidates = [p for ts, p in price_history[coin] if abs(ts - target_ts) <= 20]
+        # сравниваем только с ценами того же источника: Bybit и OKX расходятся на доли процента
+        past_candidates = [
+            p for ts, p, src in price_history[coin]
+            if src == current_source and abs(ts - target_ts) <= 20
+        ]
         if not past_candidates:
             continue
 
