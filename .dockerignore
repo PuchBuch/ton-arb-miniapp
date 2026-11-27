@@ -1,0 +1,8 @@
+.env
+.env.*
+data/
+*.db
+__pycache__/
+*.py[cod]
+.git
+.gitignore
