@@ -1,11 +1,15 @@
+import logging
 import time
 from collections import deque
 from typing import Dict
 from aiogram import Bot
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.types import WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton
 from app.config import settings
-from app.database import get_all_alerts, update_last_alert
+from app.database import delete_user_alerts, get_all_alerts, update_last_alert
 from app.services.prices import ALL_COINS
+
+logger = logging.getLogger(__name__)
 
 # coin -> deque[(ts, price, source)]
 price_history: Dict[str, deque] = {coin: deque(maxlen=720) for coin in ALL_COINS}
@@ -28,7 +32,10 @@ async def process_price_alerts(bot: Bot, cex_prices: dict):
             price_history[coin].append((now, price, source))
 
     alerts = await get_all_alerts()
+    blocked_chats = set()  # правила этих чатов уже удалены в этом проходе
     for alert in alerts:
+        if alert["chat_id"] in blocked_chats:
+            continue
         coin = alert["coin"]
         current_price, current_source = prices.get(coin, (None, None))
         if not current_price or coin not in price_history:
@@ -62,5 +69,10 @@ async def process_price_alerts(bot: Bot, cex_prices: dict):
             ]])
             try:
                 await bot.send_message(chat_id=alert["chat_id"], text=text, parse_mode="HTML", reply_markup=kb)
-            except Exception as e:
-                print(f"Alert send error: {e}")
+            except TelegramForbiddenError:
+                # бот заблокирован / пользователь удалён — правила этого чата больше не нужны
+                removed = await delete_user_alerts(alert["chat_id"])
+                blocked_chats.add(alert["chat_id"])
+                logger.info("chat %s недоступен (Forbidden), удалено правил: %d", alert["chat_id"], removed)
+            except Exception:
+                logger.exception("Alert send error for chat %s", alert["chat_id"])

@@ -51,6 +51,13 @@ async def delete_alert(alert_id: int, chat_id: int):
         )
         await db.commit()
 
+async def delete_user_alerts(chat_id: int) -> int:
+    """Удаляет все правила пользователя; возвращает число удалённых."""
+    async with aiosqlite.connect(settings.DB_PATH) as db:
+        cursor = await db.execute("DELETE FROM alerts WHERE chat_id = ?", (chat_id,))
+        await db.commit()
+        return cursor.rowcount
+
 async def get_all_alerts() -> list:
     async with aiosqlite.connect(settings.DB_PATH) as db:
         db.row_factory = aiosqlite.Row
