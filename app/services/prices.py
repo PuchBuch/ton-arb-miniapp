@@ -59,12 +59,43 @@ async def simulate_stonfi(session: aiohttp.ClientSession, offer_coin: str, ask_c
         pass
     return 0.0
 
+def amm_out(amount_in: float, reserve_in: float, reserve_out: float, fee: float) -> float:
+    """Выход свапа в пуле x*y=k: комиссия удерживается со входа."""
+    if amount_in <= 0 or reserve_in <= 0 or reserve_out <= 0:
+        return 0.0
+    amount_in_after_fee = amount_in * (1 - fee)
+    return reserve_out * amount_in_after_fee / (reserve_in + amount_in_after_fee)
+
+def dedust_swap(route: list, offer_coin: str, amount: float) -> float:
+    """Прогоняет amount через цепочку пулов route, начиная с offer_coin.
+
+    Каждый пул: {"assets": (coin_a, coin_b), "reserves": (ra, rb), "fee": float},
+    резервы в человеческих единицах (с учётом decimals).
+    """
+    current = offer_coin
+    for pool in route:
+        a, b = pool["assets"]
+        ra, rb = pool["reserves"]
+        if current == a:
+            amount, current = amm_out(amount, ra, rb, pool["fee"]), b
+        elif current == b:
+            amount, current = amm_out(amount, rb, ra, pool["fee"]), a
+        else:
+            return 0.0
+    return amount
+
+def dedust_route_for(routes: dict, coin: str, direction: str) -> list:
+    """routes[coin] хранит путь coin → USDT; для USDT → coin берём его в обратном порядке."""
+    route = routes.get(coin, [])
+    return route if direction == "sell" else list(reversed(route))
+
 async def fetch_dedust_rates(session: aiohttp.ClientSession) -> dict:
-    rates = {}
+    """Возвращает {coin: [pool, ...]} — путь пулов DeDust от coin к USDT."""
+    routes = {}
     try:
         async with session.get("https://api.dedust.io/v2/pools", timeout=6) as resp:
             if resp.status != 200:
-                return rates
+                return routes
             pools = await resp.json()
             for pool in pools:
                 assets = pool.get("assets", [])
@@ -75,26 +106,33 @@ async def fetch_dedust_rates(session: aiohttp.ClientSession) -> dict:
                 res0, res1 = int(reserves[0]), int(reserves[1])
                 if res0 == 0 or res1 == 0:
                     continue
+                fee = float(pool.get("tradeFee", 0.25)) / 100
 
                 for coin in DEX_SUPPORTED_COINS:
                     c_addr = TON_JETTONS[coin]
                     if addr0 == c_addr and addr1 == TON_JETTONS["USDT"]:
-                        rates[coin] = (res1 / 1e6) / (res0 / (10 ** DECIMALS[coin]))
+                        r_coin, r_usdt = res0, res1
                     elif addr1 == c_addr and addr0 == TON_JETTONS["USDT"]:
-                        rates[coin] = (res0 / 1e6) / (res1 / (10 ** DECIMALS[coin]))
+                        r_coin, r_usdt = res1, res0
+                    else:
+                        continue
+                    routes[coin] = [{
+                        "assets": (coin, "USDT"),
+                        "reserves": (r_coin / 10 ** DECIMALS[coin], r_usdt / 10 ** DECIMALS["USDT"]),
+                        "fee": fee,
+                    }]
     except Exception as e:
         print(f"DeDust fetch error: {e}")
-    return rates
+    return routes
 
 async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: float = 1000.0) -> list:
     cex_prices = await fetch_cex_prices(session)
-    dedust_rates = await fetch_dedust_rates(session)
+    dedust_routes = await fetch_dedust_rates(session)
 
     results = []
     gas_usdt = 0.35
     cex_fee = 0.001
     withdraw_fee = 0.25
-    dex_fee = 0.0025
 
     for coin in ALL_COINS:
         bybit_p = cex_prices.get("bybit", {}).get(coin)
@@ -114,12 +152,13 @@ async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: 
             usdt_cex = (coins_from_ston * cex_p) * (1 - cex_fee)
             profit_ston_cex = usdt_cex - volume_usdt if coins_from_ston else -volume_usdt
 
-            dedust_p = dedust_rates.get(coin, 0.0)
             profit_dex_to_dex = 0.0
             dex_route = "STON.fi ↔ DeDust"
-            if dedust_p > 0 and coins_from_ston > 0:
-                p1 = ((coins_from_ston * dedust_p) * (1 - dex_fee) - gas_usdt) - volume_usdt
-                coins_from_dedust = ((volume_usdt - gas_usdt) * (1 - dex_fee)) / dedust_p
+            if dedust_routes.get(coin) and coins_from_ston > 0:
+                # Продажа на DeDust по x*y=k с комиссией пула (учитывает price impact)
+                usdt_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "sell"), coin, coins_from_ston)
+                p1 = (usdt_dedust - gas_usdt) - volume_usdt
+                coins_from_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "buy"), "USDT", volume_usdt - gas_usdt)
                 usdt_back_ston = await simulate_stonfi(session, coin, "USDT", coins_from_dedust)
                 p2 = (usdt_back_ston - gas_usdt) - volume_usdt if usdt_back_ston else -999
                 if p1 >= p2:
