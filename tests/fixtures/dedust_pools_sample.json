@@ -1,0 +1,634 @@
+[
+ {
+  "address": "EQBD6Nt5ppjkj5ULhZ0Th8eX3vBGGji-r5D49bBvSAGCfTuU",
+  "lt": "92314936000009",
+  "totalSupply": "306623482",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "jetton",
+    "address": "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+    "metadata": {
+     "name": "Tether USD",
+     "symbol": "USDT",
+     "image": "https://assets.dedust.io/images/usdt.webp",
+     "decimals": 6
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQD-cvR0Nz6XAyRBvbhz-abTrRC6sI5tvHvvpeQraV9UAAD7",
+    "metadata": {
+     "name": "Catizen",
+     "symbol": "CATI",
+     "image": "https://assets.dedust.io/images/cati.webp",
+     "decimals": 9
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "130727908",
+   "3299144455991"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQBjB_2TLdpOhhj25F_gYmM6fMb8hbI3rx-EA4g_ALr9O0RJ",
+  "lt": "92346334000012",
+  "totalSupply": "308330091462115867",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "native",
+    "metadata": {
+     "name": "Toncoin",
+     "symbol": "TON",
+     "image": "https://assets.dedust.io/images/ton.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQCvxJy4eG8hyHBFsZ7eePxrRsUQSFE_jpptRAYBmcG_DOGS",
+    "metadata": {
+     "name": "Dogs",
+     "symbol": "DOGS",
+     "image": "https://assets.dedust.io/images/dogs.webp",
+     "decimals": 9
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "9337251234205",
+   "391921608938795894"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQCUhnOllvxtLDEj3_9k0yMeTQ4Wv6rFBtXr2wnzKzucZeER",
+  "lt": "92343391000005",
+  "totalSupply": "4805159931561522",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "native",
+    "metadata": {
+     "name": "Toncoin",
+     "symbol": "TON",
+     "image": "https://assets.dedust.io/images/ton.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT",
+    "metadata": {
+     "name": "Notcoin",
+     "symbol": "NOT",
+     "image": "https://assets.dedust.io/images/not.webp",
+     "decimals": 9
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "7693923831139",
+   "32077219485232754"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQDf4-vsa5g-o2r6hExk2c6SdkAcW0NJMCv_1Pp68iwfaTce",
+  "lt": "92343394000014",
+  "totalSupply": "415811325960405",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "native",
+    "metadata": {
+     "name": "Toncoin",
+     "symbol": "TON",
+     "image": "https://assets.dedust.io/images/ton.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQAJ8uWd7EBqsmpSWaRdf_I-8R8-XHwh3gsNKhy-UrdrPcUo",
+    "metadata": {
+     "name": "Hamster Kombat",
+     "symbol": "HMSTR",
+     "image": "https://assets.dedust.io/images/hmstr1.webp",
+     "decimals": 9
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "290122979560",
+   "2312814086234585"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQAyOzOJYwzrXNdhQkskblthpYmm6iL_XeXEcaDuQmV0vxQQ",
+  "lt": "92347637000009",
+  "totalSupply": "97026",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "jetton",
+    "address": "EQCvxJy4eG8hyHBFsZ7eePxrRsUQSFE_jpptRAYBmcG_DOGS",
+    "metadata": {
+     "name": "Dogs",
+     "symbol": "DOGS",
+     "image": "https://assets.dedust.io/images/dogs.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+    "metadata": {
+     "name": "Tether USD",
+     "symbol": "USDT",
+     "image": "https://assets.dedust.io/images/usdt.webp",
+     "decimals": 6
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "4193159691212638",
+   "146933721"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQA26n1eVOKbzxZQr7hIswf7_kykj8gGhybp_7w5FFmwyA21",
+  "lt": "92314160000028",
+  "totalSupply": "20397254420657",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "jetton",
+    "address": "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT",
+    "metadata": {
+     "name": "Notcoin",
+     "symbol": "NOT",
+     "image": "https://assets.dedust.io/images/not.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+    "metadata": {
+     "name": "Tether USD",
+     "symbol": "USDT",
+     "image": "https://assets.dedust.io/images/usdt.webp",
+     "decimals": 6
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "134747411904598",
+   "46489118"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQA-X_yo3fzzbDbJ_0bzFWKqtRuZFIRa1sJsveZJ1YpViO3r",
+  "lt": "92350987000017",
+  "totalSupply": "7748353517984",
+  "type": "volatile",
+  "tradeFee": "0.1",
+  "assets": [
+   {
+    "type": "native",
+    "metadata": {
+     "name": "Toncoin",
+     "symbol": "TON",
+     "image": "https://assets.dedust.io/images/ton.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+    "metadata": {
+     "name": "Tether USD",
+     "symbol": "USDT",
+     "image": "https://assets.dedust.io/images/usdt.webp",
+     "decimals": 6
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "224131114239675",
+   "328325558036"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQBBBRzx8znjughtmb6Cx7ixtTV7kJWuLgIyOQHm5y_N9Yl9",
+  "lt": "91000838000005",
+  "totalSupply": "1000",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "native",
+    "metadata": {
+     "name": "Toncoin",
+     "symbol": "TON",
+     "image": "https://assets.dedust.io/images/ton.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQB4zZusHsbU2vVTPqjhlokIOoiZhEdCMT703CWEzhTOo__X",
+    "metadata": null
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "130229",
+   "19967490345"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQBaB2kVhO3VYQgGDRYwghVAkpk6kRFGgsm040cj5Y3z5Dd-",
+  "lt": "92343391000014",
+  "totalSupply": "11199364325236",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "jetton",
+    "address": "EQAJ8uWd7EBqsmpSWaRdf_I-8R8-XHwh3gsNKhy-UrdrPcUo",
+    "metadata": {
+     "name": "Hamster Kombat",
+     "symbol": "HMSTR",
+     "image": "https://assets.dedust.io/images/hmstr1.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+    "metadata": {
+     "name": "Tether USD",
+     "symbol": "USDT",
+     "image": "https://assets.dedust.io/images/usdt.webp",
+     "decimals": 6
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "119024280581225",
+   "21626917"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQDrKpd4ahreskvD1loPFg9Cr7nBPz4CLF9h88R3FvkdJzxz",
+  "lt": "68364170000009",
+  "totalSupply": "1000",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "jetton",
+    "address": "EQB4zZusHsbU2vVTPqjhlokIOoiZhEdCMT703CWEzhTOo__X",
+    "metadata": null
+   },
+   {
+    "type": "jetton",
+    "address": "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+    "metadata": {
+     "name": "Tether USD",
+     "symbol": "USDT",
+     "image": "https://assets.dedust.io/images/usdt.webp",
+     "decimals": 6
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "94617349762",
+   "603"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQD3RMZD1i2EO1UFYJPwBuxqnesVejvn5SvZ5QIDfW76DJpy",
+  "lt": "92312663000009",
+  "totalSupply": "11249349766365",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "native",
+    "metadata": {
+     "name": "Toncoin",
+     "symbol": "TON",
+     "image": "https://assets.dedust.io/images/ton.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQD-cvR0Nz6XAyRBvbhz-abTrRC6sI5tvHvvpeQraV9UAAD7",
+    "metadata": {
+     "name": "Catizen",
+     "symbol": "CATI",
+     "image": "https://assets.dedust.io/images/cati.webp",
+     "decimals": 9
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "92760470711",
+   "3480269211305"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQAAABGlCyy4Vd1Vly6ifo-7dsPq8TWRhyOEmw5b22nq5lY3",
+  "lt": "46610822000001",
+  "totalSupply": "1000",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "native",
+    "metadata": {
+     "name": "Toncoin",
+     "symbol": "TON",
+     "image": "https://assets.dedust.io/images/ton.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQCeukYgHmFOtvhfUdQXXyE3K2Conq2uX7zONaO-Rvk6QNxL",
+    "metadata": null
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "9960001",
+   "1"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQAABO1BFsoBdXB08i7J4lKGh8isJgy5iq23auiTmDzEwXgR",
+  "lt": "80972217000009",
+  "totalSupply": "1000",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "jetton",
+    "address": "EQAQXlWJvGbbFfE8F3oS8s87lIgdovS455IsWFaRdmJetTon",
+    "metadata": {
+     "name": "JetTon",
+     "symbol": "JETTON",
+     "image": "https://assets.dedust.io/images/jetton.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQBynBO23ywHy_CgarY9NK9FTz0yDsG82PtcbSTQgGoXwiuA",
+    "metadata": {
+     "name": "TON Bridge USDT",
+     "symbol": "jUSDT",
+     "image": "https://assets.dedust.io/images/usdt-old.webp",
+     "decimals": 6
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "60231",
+   "4"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQAAIl2t0UhOdcKWjMfP7Rrmhb0h0SHSZo48meLKNK7yYsPq",
+  "lt": "0",
+  "totalSupply": "0",
+  "type": "volatile",
+  "tradeFee": "0.25",
+  "assets": [
+   {
+    "type": "jetton",
+    "address": "EQAcjv-v76upZgRoRNUM6tCmd6d9Q09sWVTFqCdfLeuP4P3b",
+    "metadata": null
+   },
+   {
+    "type": "jetton",
+    "address": "EQC47093oX5Xhb0xuk2lCr2RhS8rj-vul61u4W2UH5ORmG_O",
+    "metadata": {
+     "name": "Grm",
+     "symbol": "GRM",
+     "image": "https://assets.dedust.io/images/gram.webp",
+     "decimals": 9
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "0",
+   "0"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ },
+ {
+  "address": "EQABt8YegyD7VJnZdFVwom8wwqp0E0X8tN2Y6NhrDmbrnSXP",
+  "lt": "91226145000009",
+  "totalSupply": "30006621746649",
+  "type": "stable",
+  "tradeFee": "0.05",
+  "assets": [
+   {
+    "type": "native",
+    "metadata": {
+     "name": "Toncoin",
+     "symbol": "TON",
+     "image": "https://assets.dedust.io/images/ton.webp",
+     "decimals": 9
+    }
+   },
+   {
+    "type": "jetton",
+    "address": "EQB0SoxuGDx5qjVt0P_bPICFeWdFLBmVopHhjgfs0q-wsTON",
+    "metadata": {
+     "name": "Ton Whales liquid staking token",
+     "symbol": "wsTON",
+     "image": "https://assets.dedust.io/images/wston-whales.webp",
+     "decimals": 9
+    }
+   }
+  ],
+  "lastPrice": null,
+  "reserves": [
+   "42057392609935",
+   "18341729970653"
+  ],
+  "stats": {
+   "fees": [
+    "0",
+    "0"
+   ],
+   "volume": [
+    "0",
+    "0"
+   ]
+  }
+ }
+]
