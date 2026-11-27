@@ -12,7 +12,7 @@ from app.config import settings
 from app.bot import bot, dp
 from app.database import init_db, add_alert, get_user_alerts, delete_alert, MAX_ALERTS_PER_USER
 from app.security import verify_telegram_init_data
-from app.services.prices import ALL_COINS, fetch_cex_prices, calculate_full_arbitrage
+from app.services.prices import ALL_COINS, coin_label, fetch_cex_prices, calculate_full_arbitrage
 from app.services.alerts import process_price_alerts
 
 async def background_worker():
@@ -126,7 +126,7 @@ async def api_spreads(volume: float = 1000.0, x_telegram_init_data: str = Header
 async def api_list_alerts(x_telegram_init_data: str = Header(default="")):
     user = verify_telegram_init_data(x_telegram_init_data)
     alerts = await get_user_alerts(user["id"])
-    return {"alerts": alerts}
+    return {"alerts": [{**a, "coin_label": coin_label(a["coin"])} for a in alerts]}
 
 @app.post("/api/alerts")
 async def api_create_alert(body: CreateAlertBody, x_telegram_init_data: str = Header(default="")):

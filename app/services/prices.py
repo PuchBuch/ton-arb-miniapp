@@ -27,7 +27,18 @@ DECIMALS = {
 ALL_COINS = ["TON", "NOT", "DOGS", "HMSTR", "CATI", "X", "BTC", "ETH", "SOL"]
 DEX_SUPPORTED_COINS = ["TON", "NOT", "DOGS", "HMSTR", "CATI", "X"]
 
-_TARGET_SYMBOLS = {f"{c}USDT": c for c in ALL_COINS}
+# Тикер монеты на Bybit/OKX, если он отличается от внутреннего имени.
+# TON переименован в GRAM: с 16–22.06.2026 пары TON сняты с Bybit/OKX, торгуются GRAMUSDT / GRAM-USDT.
+# В блокчейне актив прежний — нативный (STON.fi: тот же адрес EQAAAA…M9c, DeDust: type=native).
+CEX_SYMBOLS = {"TON": "GRAM"}
+
+# Имя для интерфейса и сообщений бота
+COIN_LABELS = {"TON": "GRAM (ex-TON)"}
+
+def coin_label(coin: str) -> str:
+    return COIN_LABELS.get(coin, coin)
+
+_TARGET_SYMBOLS = {f"{CEX_SYMBOLS.get(c, c)}USDT": c for c in ALL_COINS}
 
 def _to_price(value) -> float | None:
     """Цена из тикера: пустая строка/0/мусор → None."""
@@ -381,7 +392,7 @@ def dedust_ton_price(dedust_routes: dict) -> float | None:
     return None
 
 def pick_ton_price(cex_prices: dict, dedust_routes: dict) -> float | None:
-    """Цена TON для пересчёта газа: CEX (last), иначе пул TON/USDT на DeDust."""
+    """Цена TON (GRAM) для пересчёта газа: CEX (GRAMUSDT, last), запасной вариант — пул TON/USDT на DeDust."""
     for exchange in ("bybit", "okx"):
         quote = cex_prices.get(exchange, {}).get("TON")
         if quote:
@@ -437,6 +448,7 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
     return {
         "type": "ton_dex",
         "coin": coin,
+        "coin_label": coin_label(coin),
         "cex_name": cex_label,
         "cex_price": round(cex_quote["last"], 6) if cex_quote else None,
         "ston_price": round(volume_usdt / coins_from_ston, 6) if coins_from_ston else None,
@@ -465,6 +477,7 @@ def _cex_cex_result(coin: str, bybit: dict, okx: dict, volume_usdt: float) -> di
     return {
         "type": "cex_cex",
         "coin": coin,
+        "coin_label": coin_label(coin),
         "cex_name": "Bybit / OKX",
         "cex_price": round(bybit["last"], 2),
         "ston_price": round(okx["last"], 2),
@@ -496,7 +509,7 @@ async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: 
         if coin in DEX_SUPPORTED_COINS:
             if ton_price is None:
                 continue
-            # Без котировки CEX (TON и X сейчас не торгуются на Bybit/OKX) CEX-маршруты = null,
+            # Без котировки CEX (временно нет bid/ask) CEX-маршруты = null,
             # а DEX↔DEX всё равно считается
             if has_book(bybit):
                 cex_name, quote = "Bybit", bybit

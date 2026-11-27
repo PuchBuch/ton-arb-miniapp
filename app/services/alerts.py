@@ -7,7 +7,7 @@ from aiogram.exceptions import TelegramForbiddenError
 from aiogram.types import WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton
 from app.config import settings
 from app.database import delete_user_alerts, get_all_alerts, update_last_alert
-from app.services.prices import ALL_COINS
+from app.services.prices import ALL_COINS, coin_label
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,7 @@ async def process_price_alerts(bot: Bot, cex_prices: dict):
             await update_last_alert(alert["id"], now)
             icon = "🚀" if change_pct > 0 else "🔻"
             text = (
-                f"{icon} <b>Резкое движение {coin}: {change_pct:+.2f}%</b> за {alert['mins']} мин\n"
+                f"{icon} <b>Резкое движение {coin_label(coin)}: {change_pct:+.2f}%</b> за {alert['mins']} мин\n"
                 f"Курс: ${past_price:.5f} → <b>${current_price:.5f}</b>\n\n"
                 f"Откройте Mini App, чтобы проверить арбитражный спред."
             )

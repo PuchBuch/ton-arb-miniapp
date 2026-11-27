@@ -111,7 +111,7 @@
     <h2>🔔 Трекер скачков курса (±X% за N мин)</h2>
     <div class="row">
       <select id="alertCoin">
-        <option value="TON">TON</option>
+        <option value="TON">GRAM (ex-TON)</option>
         <option value="NOT">NOT</option>
         <option value="DOGS">DOGS</option>
         <option value="HMSTR">HMSTR</option>
@@ -232,7 +232,7 @@
         container.innerHTML += `
           <div class="card">
             <div class="row">
-              <strong>${esc(s.coin)} / USDT</strong>
+              <strong>${esc(s.coin_label || s.coin)} / USDT</strong>
               <span class="muted">${firstLabel} | ${secondLabel}</span>
             </div>
             <div class="row">
@@ -305,7 +305,7 @@
         }
         list.innerHTML = data.alerts.map(a => `
           <div class="row" style="border-top: 1px solid #333; padding-top: 8px;">
-            <span><b>${esc(a.coin)}</b>: движение ±${esc(a.pct)}% за ${esc(a.mins)} мин</span>
+            <span><b>${esc(a.coin_label || a.coin)}</b>: движение ±${esc(a.pct)}% за ${esc(a.mins)} мин</span>
             <button class="del-btn" onclick="deleteAlert(${Number(a.id)})">Удалить</button>
           </div>
         `).join('');
