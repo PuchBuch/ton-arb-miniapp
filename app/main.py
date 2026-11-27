@@ -27,7 +27,7 @@ async def background_worker():
 async def lifespan(app: FastAPI):
     await init_db()
     worker_task = asyncio.create_task(background_worker())
-    bot_task = asyncio.create_task(dp.start_polling(bot))
+    bot_task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
     yield
     worker_task.cancel()
     bot_task.cancel()
