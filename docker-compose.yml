@@ -4,6 +4,9 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      # БД всегда в смонтированном томе, даже если в .env DB_PATH не задан
+      - DB_PATH=/data/alerts.db
     ports:
       - "8000:8000"
     volumes:
