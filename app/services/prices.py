@@ -233,41 +233,52 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
         simulate_stonfi(session, coin, "USDT", coins_from_cex),
         simulate_stonfi(session, "USDT", coin, volume_usdt - GAS_USDT),
     )
-    profit_cex_ston = (usdt_ston - GAS_USDT) - volume_usdt if usdt_ston else -volume_usdt
+    # None = симуляция не удалась, данных нет (а не убыток в весь объём)
+    profit_cex_ston = (usdt_ston - GAS_USDT) - volume_usdt if usdt_ston else None
+    profit_ston_cex = (coins_from_ston * cex_p) * (1 - CEX_FEE) - volume_usdt if coins_from_ston else None
 
-    usdt_cex = (coins_from_ston * cex_p) * (1 - CEX_FEE)
-    profit_ston_cex = usdt_cex - volume_usdt if coins_from_ston else -volume_usdt
-
-    profit_dex_to_dex = 0.0
-    dex_route = "STON.fi ↔ DeDust"
-    if dedust_routes.get(coin) and coins_from_ston > 0:
-        # Продажа на DeDust по x*y=k с комиссией пула (учитывает price impact)
-        usdt_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "sell"), coin, coins_from_ston)
-        p1 = (usdt_dedust - GAS_USDT) - volume_usdt
+    # Свапы на DeDust считаются по x*y=k с комиссией пула (учитывают price impact)
+    p1 = p2 = None
+    if dedust_routes.get(coin):
+        if coins_from_ston:
+            usdt_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "sell"), coin, coins_from_ston)
+            p1 = (usdt_dedust - GAS_USDT) - volume_usdt
         coins_from_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "buy"), "USDT", volume_usdt - GAS_USDT)
-        usdt_back_ston = await simulate_stonfi(session, coin, "USDT", coins_from_dedust)
-        p2 = (usdt_back_ston - GAS_USDT) - volume_usdt if usdt_back_ston else -999
-        if p1 >= p2:
-            profit_dex_to_dex, dex_route = p1, "STON.fi → DeDust"
-        else:
-            profit_dex_to_dex, dex_route = p2, "DeDust → STON.fi"
+        if coins_from_dedust > 0:
+            usdt_back_ston = await simulate_stonfi(session, coin, "USDT", coins_from_dedust)
+            if usdt_back_ston:
+                p2 = (usdt_back_ston - GAS_USDT) - volume_usdt
 
+    options = [(p, label) for p, label in ((p1, "STON.fi → DeDust"), (p2, "DeDust → STON.fi")) if p is not None]
+    if options:
+        profit_dex_to_dex, dex_route = max(options, key=lambda o: o[0])
+    else:
+        profit_dex_to_dex, dex_route = None, "STON.fi ↔ DeDust"
+
+    route1_pct, route1_usdt = _profit_fields(profit_cex_ston, volume_usdt)
+    route2_pct, route2_usdt = _profit_fields(profit_ston_cex, volume_usdt)
+    route3_pct, route3_usdt = _profit_fields(profit_dex_to_dex, volume_usdt)
     return {
         "type": "ton_dex",
         "coin": coin,
         "cex_name": cex_name,
         "cex_price": round(cex_p, 6),
-        "ston_price": round(volume_usdt / coins_from_ston, 6) if coins_from_ston else 0,
+        "ston_price": round(volume_usdt / coins_from_ston, 6) if coins_from_ston else None,
         "route1_label": f"{cex_name} → STON.fi",
-        "route1_pct": round((profit_cex_ston / volume_usdt) * 100, 2),
-        "route1_usdt": round(profit_cex_ston, 2),
+        "route1_pct": route1_pct,
+        "route1_usdt": route1_usdt,
         "route2_label": f"STON.fi → {cex_name}",
-        "route2_pct": round((profit_ston_cex / volume_usdt) * 100, 2),
-        "route2_usdt": round(profit_ston_cex, 2),
+        "route2_pct": route2_pct,
+        "route2_usdt": route2_usdt,
         "route3_label": f"DEX ({dex_route})",
-        "route3_pct": round((profit_dex_to_dex / volume_usdt) * 100, 2),
-        "route3_usdt": round(profit_dex_to_dex, 2),
+        "route3_pct": route3_pct,
+        "route3_usdt": route3_usdt,
     }
+
+def _profit_fields(profit: float | None, volume_usdt: float) -> tuple[float | None, float | None]:
+    if profit is None:
+        return None, None
+    return round(profit / volume_usdt * 100, 2), round(profit, 2)
 
 def _cex_cex_result(coin: str, bybit_p: float, okx_p: float, volume_usdt: float) -> dict:
     coins_b = (volume_usdt * (1 - CEX_FEE) - 1.0) / bybit_p

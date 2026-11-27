@@ -177,6 +177,7 @@
     }
 
     function fmtSpread(pct, usdt) {
+      if (pct === null || pct === undefined) return '<span class="muted">нет данных</span>';
       const cls = pct > 0 ? 'pos' : 'neg';
       const sign = pct > 0 ? '+' : '';
       return `<span class="${cls}">${sign}${pct}% (${sign}${usdt} $)</span>`;
@@ -202,7 +203,8 @@
 
       container.innerHTML = '';
       items.forEach(s => {
-        const secondLabel = s.type === 'ton_dex' ? `STON: $${s.ston_price}` : `OKX: $${s.ston_price}`;
+        const secondPrice = s.ston_price === null ? 'нет данных' : `$${s.ston_price}`;
+        const secondLabel = s.type === 'ton_dex' ? `STON: ${secondPrice}` : `OKX: ${secondPrice}`;
         const firstLabel = s.type === 'ton_dex' ? `${s.cex_name}: $${s.cex_price}` : `Bybit: $${s.cex_price}`;
         const thirdRow = s.route3_label ? `
           <div class="row">
