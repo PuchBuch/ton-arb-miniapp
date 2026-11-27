@@ -221,7 +221,9 @@ def build_dedust_routes(pools: list) -> dict:
             continue
         if r0 <= 0 or r1 <= 0:
             continue
-        p = {"address": pool.get("address"), "assets": (c0, c1), "reserves": (r0, r1), "fee": fee}
+        # reserves_at = None: резервы из /v2/pools неизвестной свежести (бывают сильно устаревшими)
+        p = {"address": pool.get("address"), "assets": (c0, c1), "reserves": (r0, r1), "fee": fee,
+             "reserves_at": None}
         for coin, quote in ((c0, c1), (c1, c0)):
             if quote in ("USDT", "TON") and coin != "USDT":
                 candidates.append((coin, quote, p))
@@ -298,8 +300,20 @@ async def fetch_pool_reserves(session: aiohttp.ClientSession, address: str,
         logger.exception("toncenter get_reserves %s error", address)
     return None
 
-def apply_reserves(routes: dict, reserves_by_address: dict) -> dict:
-    """Новые маршруты с обновлёнными резервами; пулы без свежих данных остаются как были."""
+def apply_reserves(routes: dict, reserves_by_address: dict,
+                   fetched_at: float | dict | None = None) -> dict:
+    """Новые маршруты с обновлёнными резервами; пулы без свежих данных остаются как были.
+
+    fetched_at — unix-время получения резервов: одно на все пулы или {address: время}
+    (по умолчанию — сейчас).
+    """
+    now = time.time()
+
+    def stamp(addr: str) -> float:
+        if isinstance(fetched_at, dict):
+            return fetched_at.get(addr, now)
+        return now if fetched_at is None else fetched_at
+
     updated = {}
     for route in routes.values():
         for pool in route:
@@ -310,7 +324,7 @@ def apply_reserves(routes: dict, reserves_by_address: dict) -> dict:
             c0, c1 = pool["assets"]
             r0, r1 = raw[0] / 10 ** DECIMALS[c0], raw[1] / 10 ** DECIMALS[c1]
             if r0 > 0 and r1 > 0:
-                updated[addr] = {**pool, "reserves": (r0, r1)}
+                updated[addr] = {**pool, "reserves": (r0, r1), "reserves_at": stamp(addr)}
     return {
         coin: [updated.get(pool.get("address"), pool) for pool in route]
         for coin, route in routes.items()
@@ -322,16 +336,17 @@ async def refresh_reserves(session: aiohttp.ClientSession, routes: dict, api_key
     ))
     # без API-ключа toncenter пропускает ~1 запрос/с — идём последовательно с паузой
     delay = 0.15 if api_key else 1.1
-    reserves = {}
+    reserves, fetched_at = {}, {}
     for i, addr in enumerate(addresses):
         if i:
             await asyncio.sleep(delay)
         raw = await fetch_pool_reserves(session, addr, api_key)
         if raw:
             reserves[addr] = raw
+            fetched_at[addr] = time.time()  # у каждого пула своё время: опрос идёт секунды
     if len(reserves) < len(addresses):
         logger.warning("DeDust reserves: обновлено %d из %d пулов", len(reserves), len(addresses))
-    return apply_reserves(routes, reserves)
+    return apply_reserves(routes, reserves, fetched_at)
 
 # Список пулов (25 МБ) — раз в час; резервы выбранных пулов — раз в 20 с лёгкими запросами.
 POOL_LIST_TTL = 3600.0
@@ -368,7 +383,9 @@ async def get_dedust_routes(session: aiohttp.ClientSession) -> dict:
             if now - _dedust_state["list_ts"] >= POOL_LIST_TTL:
                 routes = await fetch_dedust_rates(session)
                 if routes:
-                    _dedust_state.update(routes=routes, list_ts=now, reserves_ts=now)
+                    # резервы из списка неизвестной свежести — сразу запускаем ончейн-обновление
+                    _dedust_state.update(routes=routes, list_ts=now, reserves_ts=float("-inf"))
+                    _schedule_reserves_refresh()
                 else:
                     # не перекачивать 25 МБ на каждый запрос, если DeDust недоступен
                     _dedust_state["list_ts"] = now - POOL_LIST_TTL + POOL_LIST_RETRY
@@ -471,7 +488,16 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
         "route3_label": f"DEX ({dex_route})",
         "route3_pct": route3_pct,
         "route3_usdt": route3_usdt,
+        # unix-время самых старых резервов DeDust в маршруте; API превращает его в возраст
+        "dedust_reserves_at": route_reserves_at(route) if route else None,
     }
+
+def route_reserves_at(route: list) -> float | None:
+    """Время самых старых резервов в маршруте; None, если хоть один пул неизвестной свежести."""
+    stamps = [pool.get("reserves_at") for pool in route]
+    if not stamps or any(ts is None for ts in stamps):
+        return None
+    return min(stamps)
 
 def _profit_fields(profit: float | None, volume_usdt: float) -> tuple[float | None, float | None]:
     if profit is None:

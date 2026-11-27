@@ -95,3 +95,23 @@ def test_apply_reserves_updates_shared_pool_everywhere(routes):
     # остальные пулы и исходные маршруты не меняются
     assert updated["NOT"][0] is routes["NOT"][0]
     assert routes["TON"][0]["reserves"] == pytest.approx((224131.114239675, 328325.558036))
+
+
+# ---------- возраст резервов ----------
+
+from app.services.prices import route_reserves_at
+
+
+def test_list_reserves_have_unknown_age(routes):
+    assert all(p["reserves_at"] is None for route in routes.values() for p in route)
+    assert route_reserves_at(routes["NOT"]) is None
+
+
+def test_refreshed_reserves_carry_per_pool_time(routes):
+    not_ton = routes["NOT"][0]["address"]
+    raw = {TON_USDT: (227_077_735_491_198, 224_673_340_228), not_ton: (8_663_939_264_775, 29_088_479_728_710_122)}
+    updated = apply_reserves(routes, raw, {TON_USDT: 1000.0, not_ton: 1003.0})
+    assert [p["reserves_at"] for p in updated["NOT"]] == [1003.0, 1000.0]
+    assert route_reserves_at(updated["NOT"]) == 1000.0  # возраст маршрута — по самому старому пулу
+    # DOGS: свой пул не обновлялся → свежесть маршрута неизвестна
+    assert route_reserves_at(updated["DOGS"]) is None

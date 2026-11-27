@@ -193,6 +193,16 @@
       return `<span class="${cls}">${sign}${esc(pct)}% (${sign}${esc(usdt)} $)</span>`;
     }
 
+    // Резервы DeDust старше минуты (или неизвестной свежести) — расчёт DEX↔DEX ненадёжен
+    const DEDUST_STALE_AFTER_S = 60;
+    function dedustStaleNote(s) {
+      if (s.type !== 'ton_dex' || s.route3_pct === null || s.route3_pct === undefined) return '';
+      const age = s.dedust_reserves_age;
+      if (age !== null && age !== undefined && age <= DEDUST_STALE_AFTER_S) return '';
+      const detail = (age === null || age === undefined) ? '' : ` (${esc(age)} с назад)`;
+      return `<div class="row"><span class="neg">⚠ Данные DeDust устарели${detail}</span></div>`;
+    }
+
     function setFilter(type, el) {
       currentFilter = type;
       document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -227,7 +237,7 @@
             ${fmtSpread(pct, usdt)}
           </div>` : '';
         const coinUrl = encodeURIComponent(s.coin);
-        const thirdRow = routeRow(s.route3_label, s.route3_pct, s.route3_usdt);
+        const thirdRow = routeRow(s.route3_label, s.route3_pct, s.route3_usdt) + dedustStaleNote(s);
         const dexLinks = s.type === 'ton_dex' ? `
           <div class="row" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #333; margin-bottom: 0;">
             <a href="https://app.ston.fi/swap?chartVisible=false&ft=USDT&tt=${coinUrl}" target="_blank" rel="noopener" style="color: #2ea6ff; text-decoration: none; font-weight: 600;">↗ STON.fi</a>

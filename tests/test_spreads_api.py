@@ -73,3 +73,31 @@ def test_updated_at_returned_and_stable_from_cache(fake_calc):
     # из кэша — тот же момент расчёта, а не время запроса
     assert call(1000)["updated_at"] == first["updated_at"]
     assert fake_calc == [1000.0]
+
+
+def test_reserves_age_computed_at_response_time():
+    payload = {"spreads": [
+        {"type": "ton_dex", "coin": "NOT", "dedust_reserves_at": 1000.0},
+        {"type": "ton_dex", "coin": "X", "dedust_reserves_at": None},
+        {"type": "cex_cex", "coin": "BTC"},
+    ], "volume": 1000, "updated_at": "x"}
+    out = M.with_reserves_age(payload, now=1075.4)
+    not_row, x_row, btc_row = out["spreads"]
+    assert not_row["dedust_reserves_age"] == 75 and "dedust_reserves_at" not in not_row
+    assert x_row["dedust_reserves_age"] is None
+    assert "dedust_reserves_age" not in btc_row
+    # кэшированный payload не меняется
+    assert payload["spreads"][0]["dedust_reserves_at"] == 1000.0
+
+
+def test_cached_response_age_grows(fake_calc, monkeypatch):
+    real_now = M.time.time  # исходная функция: M.time — это сам модуль time
+
+    async def calc(session, volume_usdt):
+        return [{"type": "ton_dex", "coin": "NOT", "dedust_reserves_at": real_now() - 10}]
+
+    monkeypatch.setattr(M, "calculate_full_arbitrage", calc)
+    first = call(1000)["spreads"][0]["dedust_reserves_age"]
+    monkeypatch.setattr(M.time, "time", lambda: real_now() + 55)
+    later = call(1000)["spreads"][0]["dedust_reserves_age"]  # из кэша
+    assert first == 10 and later == 65

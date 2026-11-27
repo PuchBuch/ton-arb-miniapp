@@ -84,6 +84,21 @@ def cache_volume(volume: float) -> int:
     """Объём для расчёта и ключа кэша: ближайшее кратное 50 USDT (половина — вверх), минимум 50."""
     return max(VOLUME_STEP, math.floor(volume / VOLUME_STEP + 0.5) * VOLUME_STEP)
 
+def with_reserves_age(payload: dict, now: float) -> dict:
+    """Ответ клиенту: dedust_reserves_at (unix-время) → dedust_reserves_age (секунды на момент ответа).
+
+    Считается при каждом ответе, поэтому для кэшированного расчёта возраст тоже растёт.
+    None — у строки нет данных DeDust или их свежесть неизвестна.
+    """
+    rows = []
+    for row in payload["spreads"]:
+        row = dict(row)
+        reserves_at = row.pop("dedust_reserves_at", None)
+        if row.get("type") == "ton_dex":
+            row["dedust_reserves_age"] = max(0, round(now - reserves_at)) if reserves_at else None
+        rows.append(row)
+    return {**payload, "spreads": rows}
+
 def _prune_spreads_cache(now: float) -> None:
     # volume — произвольное число, поэтому истёкшие ключи удаляем, чтобы кэш не рос бесконечно
     for key in [k for k, (ts, _) in _spreads_cache.items() if now - ts >= SPREADS_TTL]:
@@ -104,14 +119,14 @@ async def api_spreads(volume: float = 1000.0, x_telegram_init_data: str = Header
     _prune_spreads_cache(now)
     cached = _spreads_cache.get(key)
     if cached and now - cached[0] < SPREADS_TTL:
-        return cached[1]
+        return with_reserves_age(cached[1], time.time())
 
     # Один расчёт на объём: параллельные запросы ждут его, а не дублируют
     lock = _spreads_locks.setdefault(key, asyncio.Lock())
     async with lock:
         cached = _spreads_cache.get(key)
         if cached and time.monotonic() - cached[0] < SPREADS_TTL:
-            return cached[1]
+            return with_reserves_age(cached[1], time.time())
         async with aiohttp.ClientSession() as session:
             spreads = await calculate_full_arbitrage(session, volume_usdt=float(key))
         payload = {
@@ -121,7 +136,7 @@ async def api_spreads(volume: float = 1000.0, x_telegram_init_data: str = Header
             "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         _spreads_cache[key] = (time.monotonic(), payload)
-        return payload
+        return with_reserves_age(payload, time.time())
 
 @app.get("/api/alerts")
 async def api_list_alerts(x_telegram_init_data: str = Header(default="")):
