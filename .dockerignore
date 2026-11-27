@@ -6,3 +6,6 @@ __pycache__/
 *.py[cod]
 .git
 .gitignore
+tests/
+requirements-dev.txt
+.pytest_cache/
