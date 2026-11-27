@@ -118,9 +118,9 @@
         <option value="ETH">ETH</option>
         <option value="SOL">SOL</option>
       </select>
-      <input type="number" id="alertPct" value="2.5" step="0.5" style="width: 65px;" /> %
+      <input type="number" id="alertPct" value="2.5" step="0.5" min="0.1" max="50" style="width: 65px;" /> %
       <span>за</span>
-      <input type="number" id="alertMins" value="15" min="1" style="width: 55px;" /> мин
+      <input type="number" id="alertMins" value="15" min="1" max="180" style="width: 55px;" /> мин
     </div>
     <button class="primary" onclick="createAlert()">Добавить уведомление</button>
     <div id="alertsList" style="margin-top: 12px;"></div>
@@ -293,6 +293,12 @@
       if (res.ok) {
         loadAlerts();
         tg.HapticFeedback.notificationOccurred('success');
+      } else if (res.status === 409) {
+        tg.showAlert('Достигнут лимит: не больше 20 уведомлений.');
+      } else if (res.status === 422) {
+        tg.showAlert('Проверьте значения: % от 0.1 до 50, минуты от 1 до 180.');
+      } else {
+        tg.showAlert('Не удалось добавить уведомление.');
       }
     }
 

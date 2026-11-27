@@ -4,13 +4,13 @@ from contextlib import asynccontextmanager
 import aiohttp
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
 from app.bot import bot, dp
-from app.database import init_db, add_alert, get_user_alerts, delete_alert
+from app.database import init_db, add_alert, get_user_alerts, delete_alert, MAX_ALERTS_PER_USER
 from app.security import verify_telegram_init_data
-from app.services.prices import fetch_cex_prices, calculate_full_arbitrage
+from app.services.prices import ALL_COINS, fetch_cex_prices, calculate_full_arbitrage
 from app.services.alerts import process_price_alerts
 
 async def background_worker():
@@ -37,8 +37,17 @@ app = FastAPI(lifespan=lifespan)
 
 class CreateAlertBody(BaseModel):
     coin: str
-    pct: float
-    mins: int
+    pct: float = Field(ge=0.1, le=50, allow_inf_nan=False)
+    # история цен хранит 180 мин (720 точек × 15 с), больше окно не проверить
+    mins: int = Field(ge=1, le=180)
+
+    @field_validator("coin")
+    @classmethod
+    def coin_supported(cls, v: str) -> str:
+        v = v.strip().upper()
+        if v not in ALL_COINS:
+            raise ValueError(f"coin must be one of: {', '.join(ALL_COINS)}")
+        return v
 
 @app.get("/", response_class=HTMLResponse)
 async def serve_index():
@@ -99,7 +108,11 @@ async def api_list_alerts(x_telegram_init_data: str = Header(default="")):
 @app.post("/api/alerts")
 async def api_create_alert(body: CreateAlertBody, x_telegram_init_data: str = Header(default="")):
     user = verify_telegram_init_data(x_telegram_init_data)
-    await add_alert(user["id"], body.coin, body.pct, body.mins)
+    if not await add_alert(user["id"], body.coin, body.pct, body.mins):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Не больше {MAX_ALERTS_PER_USER} правил на пользователя",
+        )
     return {"status": "ok"}
 
 @app.delete("/api/alerts/{alert_id}")

@@ -15,13 +15,25 @@ async def init_db():
         """)
         await db.commit()
 
-async def add_alert(chat_id: int, coin: str, pct: float, mins: int):
+MAX_ALERTS_PER_USER = 20
+
+async def add_alert(chat_id: int, coin: str, pct: float, mins: int) -> bool:
+    """Добавляет правило. Возвращает False, если у пользователя уже MAX_ALERTS_PER_USER правил.
+
+    Проверка лимита и вставка — один SQL-запрос, поэтому параллельные запросы
+    не могут превысить лимит.
+    """
     async with aiosqlite.connect(settings.DB_PATH) as db:
-        await db.execute(
-            "INSERT INTO alerts (chat_id, coin, pct, mins) VALUES (?, ?, ?, ?)",
-            (chat_id, coin.upper(), abs(pct), mins)
+        cursor = await db.execute(
+            """
+            INSERT INTO alerts (chat_id, coin, pct, mins)
+            SELECT ?, ?, ?, ?
+            WHERE (SELECT COUNT(*) FROM alerts WHERE chat_id = ?) < ?
+            """,
+            (chat_id, coin.upper(), abs(pct), mins, chat_id, MAX_ALERTS_PER_USER)
         )
         await db.commit()
+        return cursor.rowcount == 1
 
 async def get_user_alerts(chat_id: int) -> list:
     async with aiosqlite.connect(settings.DB_PATH) as db:
