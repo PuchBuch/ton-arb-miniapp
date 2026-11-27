@@ -1,9 +1,13 @@
 import asyncio
 import base64
 import binascii
+import json
+import logging
 import time
 
 import aiohttp
+
+logger = logging.getLogger(__name__)
 
 TON_JETTONS = {
     "TON": "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c",
@@ -91,11 +95,22 @@ async def simulate_stonfi(session: aiohttp.ClientSession, offer_coin: str, ask_c
     )
     try:
         async with session.post(url, timeout=5) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                return int(data.get("ask_units", 0)) / (10 ** DECIMALS[ask_coin])
+            body = await resp.text()
+            if resp.status != 200:
+                logger.warning(
+                    "STON.fi simulate %s→%s failed: HTTP %s, body: %s",
+                    offer_coin, ask_coin, resp.status, body[:500],
+                )
+                return 0.0
+            try:
+                return int(json.loads(body)["ask_units"]) / (10 ** DECIMALS[ask_coin])
+            except (ValueError, KeyError, TypeError):
+                logger.warning(
+                    "STON.fi simulate %s→%s: unexpected response, body: %s",
+                    offer_coin, ask_coin, body[:500],
+                )
     except Exception:
-        pass
+        logger.exception("STON.fi simulate %s→%s request error", offer_coin, ask_coin)
     return 0.0
 
 def amm_out(amount_in: float, reserve_in: float, reserve_out: float, fee: float) -> float:
