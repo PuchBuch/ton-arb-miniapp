@@ -11,7 +11,7 @@ price_history: Dict[str, deque] = {coin: deque(maxlen=720) for coin in ALL_COINS
 
 async def process_price_alerts(bot: Bot, cex_prices: dict):
     now = time.time()
-    bybit = cex_prices.get("bybit", {})
+    bybit = {coin: q["last"] for coin, q in cex_prices.get("bybit", {}).items()}
 
     for coin, current_price in bybit.items():
         if coin in price_history:

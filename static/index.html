@@ -214,7 +214,8 @@
       items.forEach(s => {
         const secondPrice = s.ston_price === null ? 'нет данных' : `$${esc(s.ston_price)}`;
         const secondLabel = s.type === 'ton_dex' ? `STON: ${secondPrice}` : `OKX: ${secondPrice}`;
-        const firstLabel = s.type === 'ton_dex' ? `${esc(s.cex_name)}: $${esc(s.cex_price)}` : `Bybit: $${esc(s.cex_price)}`;
+        const firstPrice = s.cex_price === null ? 'нет данных' : `$${esc(s.cex_price)}`;
+        const firstLabel = s.type === 'ton_dex' ? `${esc(s.cex_name)}: ${firstPrice}` : `Bybit: ${firstPrice}`;
         const coinUrl = encodeURIComponent(s.coin);
         const thirdRow = s.route3_label ? `
           <div class="row">

@@ -25,33 +25,57 @@ DEX_SUPPORTED_COINS = ["TON", "NOT", "DOGS", "HMSTR", "CATI", "X"]
 
 _TARGET_SYMBOLS = {f"{c}USDT": c for c in ALL_COINS}
 
+def _to_price(value) -> float | None:
+    """Цена из тикера: пустая строка/0/мусор → None."""
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if price > 0 else None
+
+def make_quote(last, bid, ask) -> dict | None:
+    """Котировка {"last", "bid", "ask"}; None, если нет last."""
+    last = _to_price(last)
+    if last is None:
+        return None
+    return {"last": last, "bid": _to_price(bid), "ask": _to_price(ask)}
+
+def has_book(quote: dict | None) -> bool:
+    """Есть ли и bid, и ask — без них по стакану не посчитать."""
+    return bool(quote and quote.get("bid") and quote.get("ask"))
+
 async def _fetch_bybit(session: aiohttp.ClientSession) -> dict:
-    prices = {}
+    quotes = {}
     try:
         async with session.get("https://api.bybit.com/v5/market/tickers?category=spot", timeout=5) as resp:
             data = await resp.json()
             for item in data.get("result", {}).get("list", []):
-                sym = item["symbol"]
-                if sym in _TARGET_SYMBOLS:
-                    prices[_TARGET_SYMBOLS[sym]] = float(item["lastPrice"])
+                coin = _TARGET_SYMBOLS.get(item.get("symbol"))
+                if coin:
+                    quote = make_quote(item.get("lastPrice"), item.get("bid1Price"), item.get("ask1Price"))
+                    if quote:
+                        quotes[coin] = quote
     except Exception as e:
         print(f"Bybit fetch error: {e}")
-    return prices
+    return quotes
 
 async def _fetch_okx(session: aiohttp.ClientSession) -> dict:
-    prices = {}
+    quotes = {}
     try:
         async with session.get("https://www.okx.com/api/v5/market/tickers?instType=SPOT", timeout=5) as resp:
             data = await resp.json()
             for item in data.get("data", []):
-                inst_id = item["instId"].replace("-", "")
-                if inst_id in _TARGET_SYMBOLS:
-                    prices[_TARGET_SYMBOLS[inst_id]] = float(item["last"])
+                coin = _TARGET_SYMBOLS.get(item.get("instId", "").replace("-", ""))
+                if coin:
+                    quote = make_quote(item.get("last"), item.get("bidPx"), item.get("askPx"))
+                    if quote:
+                        quotes[coin] = quote
     except Exception as e:
         print(f"OKX fetch error: {e}")
-    return prices
+    return quotes
 
 async def fetch_cex_prices(session: aiohttp.ClientSession) -> dict:
+    """{"bybit": {coin: quote}, "okx": {coin: quote}}, quote = {"last", "bid", "ask"}."""
     bybit, okx = await asyncio.gather(_fetch_bybit(session), _fetch_okx(session))
     return {"bybit": bybit, "okx": okx}
 
@@ -225,17 +249,25 @@ GAS_USDT = 0.35
 CEX_FEE = 0.001
 WITHDRAW_FEE = 0.25
 
-async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: str, cex_p: float,
-                           dedust_routes: dict, volume_usdt: float) -> dict:
-    coins_from_cex = (volume_usdt * (1 - CEX_FEE) - WITHDRAW_FEE) / cex_p
+async def _skip() -> float:
+    return 0.0
+
+async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: str | None,
+                           cex_quote: dict | None, dedust_routes: dict, volume_usdt: float) -> dict:
+    # Покупка на CEX — по ask, продажа на CEX — по bid
+    has_cex = has_book(cex_quote)
+    coins_from_cex = (volume_usdt * (1 - CEX_FEE) - WITHDRAW_FEE) / cex_quote["ask"] if has_cex else 0.0
     # Независимые симуляции STON.fi — параллельно
     usdt_ston, coins_from_ston = await asyncio.gather(
-        simulate_stonfi(session, coin, "USDT", coins_from_cex),
+        simulate_stonfi(session, coin, "USDT", coins_from_cex) if has_cex else _skip(),
         simulate_stonfi(session, "USDT", coin, volume_usdt - GAS_USDT),
     )
-    # None = симуляция не удалась, данных нет (а не убыток в весь объём)
+    # None = симуляция не удалась или нет котировки CEX: данных нет (а не убыток в весь объём)
     profit_cex_ston = (usdt_ston - GAS_USDT) - volume_usdt if usdt_ston else None
-    profit_ston_cex = (coins_from_ston * cex_p) * (1 - CEX_FEE) - volume_usdt if coins_from_ston else None
+    profit_ston_cex = (
+        (coins_from_ston * cex_quote["bid"]) * (1 - CEX_FEE) - volume_usdt
+        if has_cex and coins_from_ston else None
+    )
 
     # Свапы на DeDust считаются по x*y=k с комиссией пула (учитывают price impact)
     p1 = p2 = None
@@ -258,16 +290,17 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
     route1_pct, route1_usdt = _profit_fields(profit_cex_ston, volume_usdt)
     route2_pct, route2_usdt = _profit_fields(profit_ston_cex, volume_usdt)
     route3_pct, route3_usdt = _profit_fields(profit_dex_to_dex, volume_usdt)
+    cex_label = cex_name or "CEX"
     return {
         "type": "ton_dex",
         "coin": coin,
-        "cex_name": cex_name,
-        "cex_price": round(cex_p, 6),
+        "cex_name": cex_label,
+        "cex_price": round(cex_quote["last"], 6) if cex_quote else None,
         "ston_price": round(volume_usdt / coins_from_ston, 6) if coins_from_ston else None,
-        "route1_label": f"{cex_name} → STON.fi",
+        "route1_label": f"{cex_label} → STON.fi",
         "route1_pct": route1_pct,
         "route1_usdt": route1_usdt,
-        "route2_label": f"STON.fi → {cex_name}",
+        "route2_label": f"STON.fi → {cex_label}",
         "route2_pct": route2_pct,
         "route2_usdt": route2_usdt,
         "route3_label": f"DEX ({dex_route})",
@@ -280,17 +313,18 @@ def _profit_fields(profit: float | None, volume_usdt: float) -> tuple[float | No
         return None, None
     return round(profit / volume_usdt * 100, 2), round(profit, 2)
 
-def _cex_cex_result(coin: str, bybit_p: float, okx_p: float, volume_usdt: float) -> dict:
-    coins_b = (volume_usdt * (1 - CEX_FEE) - 1.0) / bybit_p
-    profit_b_to_o = (coins_b * okx_p * (1 - CEX_FEE)) - volume_usdt
-    coins_o = (volume_usdt * (1 - CEX_FEE) - 1.0) / okx_p
-    profit_o_to_b = (coins_o * bybit_p * (1 - CEX_FEE)) - volume_usdt
+def _cex_cex_result(coin: str, bybit: dict, okx: dict, volume_usdt: float) -> dict:
+    # Покупаем по ask одной биржи, продаём по bid другой
+    coins_b = (volume_usdt * (1 - CEX_FEE) - 1.0) / bybit["ask"]
+    profit_b_to_o = (coins_b * okx["bid"] * (1 - CEX_FEE)) - volume_usdt
+    coins_o = (volume_usdt * (1 - CEX_FEE) - 1.0) / okx["ask"]
+    profit_o_to_b = (coins_o * bybit["bid"] * (1 - CEX_FEE)) - volume_usdt
     return {
         "type": "cex_cex",
         "coin": coin,
         "cex_name": "Bybit / OKX",
-        "cex_price": round(bybit_p, 2),
-        "ston_price": round(okx_p, 2),
+        "cex_price": round(bybit["last"], 2),
+        "ston_price": round(okx["last"], 2),
         "route1_label": "Bybit → OKX",
         "route1_pct": round((profit_b_to_o / volume_usdt) * 100, 2),
         "route1_usdt": round(profit_b_to_o, 2),
@@ -310,16 +344,22 @@ async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: 
 
     tasks = []
     for coin in ALL_COINS:
-        bybit_p = cex_prices.get("bybit", {}).get(coin)
-        okx_p = cex_prices.get("okx", {}).get(coin)
-        if not bybit_p and not okx_p:
-            continue
+        bybit = cex_prices.get("bybit", {}).get(coin)
+        okx = cex_prices.get("okx", {}).get(coin)
         if coin in DEX_SUPPORTED_COINS:
-            cex_p = bybit_p or okx_p
-            cex_name = "Bybit" if bybit_p else "OKX"
-            tasks.append(_dex_coin_result(session, coin, cex_name, cex_p, dedust_routes, volume_usdt))
-        elif bybit_p and okx_p:
-            tasks.append(_as_coro(_cex_cex_result(coin, bybit_p, okx_p, volume_usdt)))
+            # Без котировки CEX (TON и X сейчас не торгуются на Bybit/OKX) CEX-маршруты = null,
+            # а DEX↔DEX всё равно считается
+            if has_book(bybit):
+                cex_name, quote = "Bybit", bybit
+            elif has_book(okx):
+                cex_name, quote = "OKX", okx
+            else:
+                cex_name, quote = None, None
+            if quote is None and not dedust_routes.get(coin):
+                continue
+            tasks.append(_dex_coin_result(session, coin, cex_name, quote, dedust_routes, volume_usdt))
+        elif has_book(bybit) and has_book(okx):
+            tasks.append(_as_coro(_cex_cex_result(coin, bybit, okx, volume_usdt)))
 
     # gather сохраняет порядок — результаты идут в порядке ALL_COINS
     return list(await asyncio.gather(*tasks))
