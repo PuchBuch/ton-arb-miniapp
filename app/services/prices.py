@@ -1,3 +1,6 @@
+import base64
+import binascii
+
 import aiohttp
 
 TON_JETTONS = {
@@ -89,41 +92,105 @@ def dedust_route_for(routes: dict, coin: str, direction: str) -> list:
     route = routes.get(coin, [])
     return route if direction == "sell" else list(reversed(route))
 
+def normalize_address(addr: str) -> str | None:
+    """Приводит адрес TON к raw-виду 'wc:hex'.
+
+    Принимает raw ('0:abcd…') и user-friendly (EQ…/UQ…, base64 и base64url).
+    """
+    if not addr:
+        return None
+    addr = addr.strip()
+    try:
+        if ":" in addr:
+            wc, h = addr.split(":", 1)
+            return f"{int(wc)}:{bytes.fromhex(h).hex()}"
+        data = base64.urlsafe_b64decode(addr.replace("+", "-").replace("/", "_") + "==")
+        if len(data) != 36:
+            return None
+        wc = int.from_bytes(data[1:2], "big", signed=True)
+        return f"{wc}:{data[2:34].hex()}"
+    except (ValueError, binascii.Error):
+        return None
+
+# raw-адрес жетона → тикер (нативный TON адреса в DeDust не имеет, он определяется по type)
+_JETTON_BY_RAW = {
+    normalize_address(addr): coin for coin, addr in TON_JETTONS.items() if coin != "TON"
+}
+
+def _dedust_asset_coin(asset: dict) -> str | None:
+    if asset.get("type") == "native":
+        return "TON"
+    if asset.get("type") == "jetton":
+        return _JETTON_BY_RAW.get(normalize_address(asset.get("address", "")))
+    return None
+
+def build_dedust_routes(pools: list) -> dict:
+    """Из ответа api.dedust.io/v2/pools строит {coin: [pool, ...]} — путь от coin к USDT.
+
+    Для каждой монеты берётся пул с максимальной ликвидностью среди пар к USDT и к TON
+    (ликвидность в USDT = 2 × стоимость котируемой стороны). Если лучший пул — к TON,
+    маршрут продолжается через самый ликвидный пул TON/USDT.
+    """
+    candidates = []  # (coin, quote, pool)
+    for pool in pools:
+        # stable-пулы используют другую кривую, x*y=k к ним неприменима
+        if pool.get("type") != "volatile":
+            continue
+        assets = pool.get("assets") or []
+        reserves = pool.get("reserves") or []
+        if len(assets) != 2 or len(reserves) != 2:
+            continue
+        c0, c1 = _dedust_asset_coin(assets[0]), _dedust_asset_coin(assets[1])
+        if not c0 or not c1 or c0 == c1:
+            continue
+        try:
+            r0 = int(reserves[0]) / 10 ** DECIMALS[c0]
+            r1 = int(reserves[1]) / 10 ** DECIMALS[c1]
+            fee = float(pool.get("tradeFee", 0.25)) / 100
+        except (TypeError, ValueError):
+            continue
+        if r0 <= 0 or r1 <= 0:
+            continue
+        p = {"assets": (c0, c1), "reserves": (r0, r1), "fee": fee}
+        for coin, quote in ((c0, c1), (c1, c0)):
+            if quote in ("USDT", "TON") and coin != "USDT":
+                candidates.append((coin, quote, p))
+
+    def reserve_of(p: dict, coin: str) -> float:
+        return p["reserves"][p["assets"].index(coin)]
+
+    ton_usdt_pools = [p for coin, quote, p in candidates if coin == "TON" and quote == "USDT"]
+    if not ton_usdt_pools:
+        return {}
+    ton_usdt = max(ton_usdt_pools, key=lambda p: reserve_of(p, "USDT"))
+    ton_price = reserve_of(ton_usdt, "USDT") / reserve_of(ton_usdt, "TON")
+
+    best = {}  # coin -> (liquidity_usdt, quote, pool)
+    for coin, quote, p in candidates:
+        if coin not in DEX_SUPPORTED_COINS:
+            continue
+        quote_value = reserve_of(p, quote) * (ton_price if quote == "TON" else 1.0)
+        liquidity = 2 * quote_value
+        if coin not in best or liquidity > best[coin][0]:
+            best[coin] = (liquidity, quote, p)
+
+    routes = {}
+    for coin, (_, quote, p) in best.items():
+        routes[coin] = [p] if quote == "USDT" else [p, ton_usdt]
+    return routes
+
 async def fetch_dedust_rates(session: aiohttp.ClientSession) -> dict:
     """Возвращает {coin: [pool, ...]} — путь пулов DeDust от coin к USDT."""
-    routes = {}
     try:
-        async with session.get("https://api.dedust.io/v2/pools", timeout=6) as resp:
+        # ответ ~25 МБ (≈50k пулов), поэтому таймаут больше, чем у остальных запросов
+        async with session.get("https://api.dedust.io/v2/pools", timeout=30) as resp:
             if resp.status != 200:
-                return routes
-            pools = await resp.json()
-            for pool in pools:
-                assets = pool.get("assets", [])
-                reserves = pool.get("reserves", [])
-                if len(assets) != 2 or len(reserves) != 2:
-                    continue
-                addr0, addr1 = assets[0].get("address", ""), assets[1].get("address", "")
-                res0, res1 = int(reserves[0]), int(reserves[1])
-                if res0 == 0 or res1 == 0:
-                    continue
-                fee = float(pool.get("tradeFee", 0.25)) / 100
-
-                for coin in DEX_SUPPORTED_COINS:
-                    c_addr = TON_JETTONS[coin]
-                    if addr0 == c_addr and addr1 == TON_JETTONS["USDT"]:
-                        r_coin, r_usdt = res0, res1
-                    elif addr1 == c_addr and addr0 == TON_JETTONS["USDT"]:
-                        r_coin, r_usdt = res1, res0
-                    else:
-                        continue
-                    routes[coin] = [{
-                        "assets": (coin, "USDT"),
-                        "reserves": (r_coin / 10 ** DECIMALS[coin], r_usdt / 10 ** DECIMALS["USDT"]),
-                        "fee": fee,
-                    }]
+                return {}
+            pools = await resp.json(content_type=None)
+            return build_dedust_routes(pools)
     except Exception as e:
         print(f"DeDust fetch error: {e}")
-    return routes
+    return {}
 
 async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: float = 1000.0) -> list:
     cex_prices = await fetch_cex_prices(session)
