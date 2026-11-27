@@ -103,6 +103,7 @@
   </div>
 
   <!-- Список спредов -->
+  <div id="spreadsMeta" class="muted" style="margin: -4px 2px 8px;"></div>
   <div id="spreadsContainer"><div class="card muted">Загрузка котировок...</div></div>
 
   <!-- Настройка алертов -->
@@ -258,15 +259,38 @@
       }
       container.innerHTML = '<div class="card muted">Симуляция пулов STON.fi и DeDust...</div>';
 
+      const meta = document.getElementById('spreadsMeta');
+      meta.textContent = '';
+
+      let res;
       try {
-        const res = await fetch(`/api/spreads?volume=${encodeURIComponent(vol)}`, { headers: authHeaders() });
+        res = await fetch(`/api/spreads?volume=${encodeURIComponent(vol)}`, { headers: authHeaders() });
+      } catch (e) {
+        container.innerHTML = '<div class="card neg">Ошибка загрузки данных: нет связи с сервером.</div>';
+        return;
+      }
+      if (res.status === 401) {
+        container.innerHTML = '<div class="card neg">Сессия устарела. Перезапустите приложение через бота.</div>';
+        return;
+      }
+      try {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         cachedSpreads = data.spreads || [];
+        meta.textContent = formatMeta(data);
         renderSpreads();
       } catch (e) {
         container.innerHTML = '<div class="card neg">Ошибка загрузки данных</div>';
       }
+    }
+
+    // «Обновлено в 14:03:25 · объём 1000 USDT»; сервер отдаёт updated_at в UTC (ISO 8601)
+    function formatMeta(data) {
+      const parts = [];
+      const ts = data.updated_at ? new Date(data.updated_at) : null;
+      if (ts && !isNaN(ts)) parts.push(`Обновлено в ${ts.toLocaleTimeString('ru-RU')}`);
+      if (data.volume) parts.push(`объём ${data.volume} USDT`);
+      return parts.join(' · ');
     }
 
     async function loadAlerts() {

@@ -1,6 +1,7 @@
 import asyncio
 import math
 import time
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 import aiohttp
 from fastapi import FastAPI, Header, HTTPException
@@ -74,7 +75,8 @@ async def serve_icon():
 
 SPREADS_TTL = 20.0
 VOLUME_STEP = 50
-_spreads_cache: dict[int, tuple[float, list]] = {}
+# объём → (time.monotonic() расчёта, готовый ответ)
+_spreads_cache: dict[int, tuple[float, dict]] = {}
 _spreads_locks: dict[int, asyncio.Lock] = {}
 
 def cache_volume(volume: float) -> int:
@@ -101,18 +103,24 @@ async def api_spreads(volume: float = 1000.0, x_telegram_init_data: str = Header
     _prune_spreads_cache(now)
     cached = _spreads_cache.get(key)
     if cached and now - cached[0] < SPREADS_TTL:
-        return {"spreads": cached[1], "volume": key}
+        return cached[1]
 
     # Один расчёт на объём: параллельные запросы ждут его, а не дублируют
     lock = _spreads_locks.setdefault(key, asyncio.Lock())
     async with lock:
         cached = _spreads_cache.get(key)
         if cached and time.monotonic() - cached[0] < SPREADS_TTL:
-            return {"spreads": cached[1], "volume": key}
+            return cached[1]
         async with aiohttp.ClientSession() as session:
             spreads = await calculate_full_arbitrage(session, volume_usdt=float(key))
-        _spreads_cache[key] = (time.monotonic(), spreads)
-        return {"spreads": spreads, "volume": key}
+        payload = {
+            "spreads": spreads,
+            "volume": key,
+            # момент расчёта (UTC); из кэша отдаётся тот же — клиент видит возраст данных
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        _spreads_cache[key] = (time.monotonic(), payload)
+        return payload
 
 @app.get("/api/alerts")
 async def api_list_alerts(x_telegram_init_data: str = Header(default="")):

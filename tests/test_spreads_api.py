@@ -61,3 +61,15 @@ def test_requires_init_data(fake_calc):
     with pytest.raises(HTTPException) as exc:
         call(1000, init_data="")
     assert exc.value.status_code == 401
+
+
+def test_updated_at_returned_and_stable_from_cache(fake_calc):
+    from datetime import datetime, timezone
+
+    first = call(1000)
+    ts = datetime.fromisoformat(first["updated_at"])
+    assert ts.tzinfo is not None
+    assert abs((datetime.now(timezone.utc) - ts).total_seconds()) < 5
+    # из кэша — тот же момент расчёта, а не время запроса
+    assert call(1000)["updated_at"] == first["updated_at"]
+    assert fake_calc == [1000.0]
