@@ -359,25 +359,52 @@ async def get_dedust_routes(session: aiohttp.ClientSession) -> dict:
         _schedule_reserves_refresh()
     return _dedust_state["routes"]
 
-GAS_USDT = 0.35
+# Газ сети TON в TON. STON.fi для свапа TON→USDT сообщает estimated_gas_consumption
+# 0.045 TON; двухступенчатый маршрут DeDust (coin → TON → USDT) — два свапа.
+GAS_TON_SWAP = 0.05
+GAS_TON_MULTIHOP = 0.1
 CEX_FEE = 0.001
 WITHDRAW_FEE = 0.25
+
+def gas_usdt(gas_ton: float, ton_price: float) -> float:
+    return gas_ton * ton_price
+
+def dedust_gas_ton(route: list) -> float:
+    return GAS_TON_MULTIHOP if len(route) > 1 else GAS_TON_SWAP
+
+def dedust_ton_price(dedust_routes: dict) -> float | None:
+    """Спот TON/USDT из пула DeDust."""
+    for pool in dedust_routes.get("TON", []):
+        if set(pool["assets"]) == {"TON", "USDT"}:
+            reserves = dict(zip(pool["assets"], pool["reserves"]))
+            return reserves["USDT"] / reserves["TON"]
+    return None
+
+def pick_ton_price(cex_prices: dict, dedust_routes: dict) -> float | None:
+    """Цена TON для пересчёта газа: CEX (last), иначе пул TON/USDT на DeDust."""
+    for exchange in ("bybit", "okx"):
+        quote = cex_prices.get(exchange, {}).get("TON")
+        if quote:
+            return quote["last"]
+    return dedust_ton_price(dedust_routes)
 
 async def _skip() -> float:
     return 0.0
 
 async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: str | None,
-                           cex_quote: dict | None, dedust_routes: dict, volume_usdt: float) -> dict:
+                           cex_quote: dict | None, dedust_routes: dict, volume_usdt: float,
+                           ton_price: float) -> dict:
+    gas_ston = gas_usdt(GAS_TON_SWAP, ton_price)
     # Покупка на CEX — по ask, продажа на CEX — по bid
     has_cex = has_book(cex_quote)
     coins_from_cex = (volume_usdt * (1 - CEX_FEE) - WITHDRAW_FEE) / cex_quote["ask"] if has_cex else 0.0
     # Независимые симуляции STON.fi — параллельно
     usdt_ston, coins_from_ston = await asyncio.gather(
         simulate_stonfi(session, coin, "USDT", coins_from_cex) if has_cex else _skip(),
-        simulate_stonfi(session, "USDT", coin, volume_usdt - GAS_USDT),
+        simulate_stonfi(session, "USDT", coin, volume_usdt - gas_ston),
     )
     # None = симуляция не удалась или нет котировки CEX: данных нет (а не убыток в весь объём)
-    profit_cex_ston = (usdt_ston - GAS_USDT) - volume_usdt if usdt_ston else None
+    profit_cex_ston = (usdt_ston - gas_ston) - volume_usdt if usdt_ston else None
     profit_ston_cex = (
         (coins_from_ston * cex_quote["bid"]) * (1 - CEX_FEE) - volume_usdt
         if has_cex and coins_from_ston else None
@@ -385,15 +412,17 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
 
     # Свапы на DeDust считаются по x*y=k с комиссией пула (учитывают price impact)
     p1 = p2 = None
-    if dedust_routes.get(coin):
+    route = dedust_routes.get(coin)
+    if route:
+        gas_dedust = gas_usdt(dedust_gas_ton(route), ton_price)
         if coins_from_ston:
             usdt_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "sell"), coin, coins_from_ston)
-            p1 = (usdt_dedust - GAS_USDT) - volume_usdt
-        coins_from_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "buy"), "USDT", volume_usdt - GAS_USDT)
+            p1 = (usdt_dedust - gas_dedust) - volume_usdt
+        coins_from_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "buy"), "USDT", volume_usdt - gas_dedust)
         if coins_from_dedust > 0:
             usdt_back_ston = await simulate_stonfi(session, coin, "USDT", coins_from_dedust)
             if usdt_back_ston:
-                p2 = (usdt_back_ston - GAS_USDT) - volume_usdt
+                p2 = (usdt_back_ston - gas_ston) - volume_usdt
 
     options = [(p, label) for p, label in ((p1, "STON.fi → DeDust"), (p2, "DeDust → STON.fi")) if p is not None]
     if options:
@@ -456,11 +485,17 @@ async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: 
         get_dedust_routes(session),
     )
 
+    ton_price = pick_ton_price(cex_prices, dedust_routes)
+    if ton_price is None:
+        logger.warning("Нет цены TON (ни CEX, ни DeDust) — DEX-маршруты не считаются: газ не пересчитать")
+
     tasks = []
     for coin in ALL_COINS:
         bybit = cex_prices.get("bybit", {}).get(coin)
         okx = cex_prices.get("okx", {}).get(coin)
         if coin in DEX_SUPPORTED_COINS:
+            if ton_price is None:
+                continue
             # Без котировки CEX (TON и X сейчас не торгуются на Bybit/OKX) CEX-маршруты = null,
             # а DEX↔DEX всё равно считается
             if has_book(bybit):
@@ -471,7 +506,7 @@ async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: 
                 cex_name, quote = None, None
             if quote is None and not dedust_routes.get(coin):
                 continue
-            tasks.append(_dex_coin_result(session, coin, cex_name, quote, dedust_routes, volume_usdt))
+            tasks.append(_dex_coin_result(session, coin, cex_name, quote, dedust_routes, volume_usdt, ton_price))
         elif has_book(bybit) and has_book(okx):
             tasks.append(_as_coro(_cex_cex_result(coin, bybit, okx, volume_usdt)))
 
