@@ -4,7 +4,7 @@ import binascii
 import json
 import logging
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import aiohttp
 
@@ -48,25 +48,31 @@ def coin_label(coin: str) -> str:
     return COIN_LABELS.get(coin, coin)
 
 # ---------- ссылки на DEX ----------
-# Жетоны (в т.ч. USDT) — только по адресу контракта из TON_JETTONS: тикер может принадлежать
-# поддельному жетону. Нативный актив адреса-жетона не имеет, у каждого DEX свой идентификатор:
-# - STON.fi: API отдаёт нативный актив как symbol "GRAM" с default_symbol=true —
-#   тикер однозначно указывает на канонический актив (так же в гайде STON.fi: ft=GRAM)
-# - DeDust: в /v2/pools нативный актив — type "native", metadata.symbol "TON"
-DEX_NATIVE_LINK_ID = {"stonfi": "GRAM", "dedust": "TON"}
+# Жетоны — только по адресу контракта из TON_JETTONS: тикер может принадлежать поддельному жетону.
+# Форматы проверены вручную 28.11.2026:
+#   жетон, STON.fi:  https://app.ston.fi/swap?chartVisible=false&ft=<адрес USDT>&tt=<адрес жетона>
+#   жетон, DeDust:   https://dedust.io/swap/<адрес USDT>/<адрес жетона>
+#   нативный GRAM (ex-TON), STON.fi: ...&ft=<адрес USDT>&tt=GRAM
+#       (с ft=USDT по тикеру STON.fi при редиректе теряет ft — поэтому USDT адресом)
+#   нативный GRAM (ex-TON), DeDust:  https://dedust.io/swap/USDT/GRAM
+NATIVE_LINK_ID = "GRAM"
 
-def dex_asset_id(dex: str, coin: str) -> str:
-    if coin == "TON":
-        return DEX_NATIVE_LINK_ID[dex]
-    return TON_JETTONS[coin]
+def _path_segment(value: str) -> str:
+    """Аналог encodeURIComponent для сегмента пути."""
+    return quote(value, safe="")
 
 def dex_links(coin: str) -> dict:
-    """Ссылки на свап USDT → coin на STON.fi и DeDust по адресам контрактов."""
+    """Ссылки на свап USDT → coin на STON.fi и DeDust."""
     usdt = TON_JETTONS["USDT"]
+    native = coin == "TON"
+    ask = NATIVE_LINK_ID if native else TON_JETTONS[coin]
+
+    # urlencode — аналог URLSearchParams: значения экранируются
+    ston_query = urlencode({"chartVisible": "false", "ft": usdt, "tt": ask})
+    dedust_from = "USDT" if native else usdt
     return {
-        "stonfi": "https://app.ston.fi/swap?chartVisible=false"
-                  f"&ft={quote(usdt, safe='')}&tt={quote(dex_asset_id('stonfi', coin), safe='')}",
-        "dedust": f"https://dedust.io/swap/{quote(usdt, safe='')}/{quote(dex_asset_id('dedust', coin), safe='')}",
+        "stonfi": f"https://app.ston.fi/swap?{ston_query}",
+        "dedust": f"https://dedust.io/swap/{_path_segment(dedust_from)}/{_path_segment(ask)}",
     }
 
 _TARGET_SYMBOLS = {f"{CEX_SYMBOLS.get(c, c)}USDT": c for c in ALL_COINS if is_cex_listed(c)}
