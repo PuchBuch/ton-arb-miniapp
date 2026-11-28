@@ -203,6 +203,14 @@
       return `<div class="row"><span class="neg">⚠ Данные DeDust устарели${detail}</span></div>`;
     }
 
+    // Только https-ссылка на ожидаемый домен DEX, иначе ссылку не показываем
+    function dexLink(url, host, text) {
+      let parsed;
+      try { parsed = new URL(url); } catch (e) { return ''; }
+      if (parsed.protocol !== 'https:' || parsed.hostname !== host) return '';
+      return `<a href="${esc(parsed.href)}" target="_blank" rel="noopener noreferrer" style="color: #2ea6ff; text-decoration: none; font-weight: 600;">${text}</a>`;
+    }
+
     function setFilter(type, el) {
       currentFilter = type;
       document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -236,12 +244,15 @@
             <span>${esc(label)}:</span>
             ${fmtSpread(pct, usdt)}
           </div>` : '';
-        const coinUrl = encodeURIComponent(s.coin);
         const thirdRow = routeRow(s.route3_label, s.route3_pct, s.route3_usdt) + dedustStaleNote(s);
-        const dexLinks = s.type === 'ton_dex' ? `
+        // Ссылки строит сервер по адресам контрактов (не по тикерам)
+        const links = s.type === 'ton_dex' ? [
+          dexLink(s.links && s.links.stonfi, 'app.ston.fi', '↗ STON.fi'),
+          dexLink(s.links && s.links.dedust, 'dedust.io', '↗ DeDust'),
+        ].join('') : '';
+        const dexLinks = links ? `
           <div class="row" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #333; margin-bottom: 0;">
-            <a href="https://app.ston.fi/swap?chartVisible=false&ft=USDT&tt=${coinUrl}" target="_blank" rel="noopener" style="color: #2ea6ff; text-decoration: none; font-weight: 600;">↗ STON.fi</a>
-            <a href="https://dedust.io/swap/USDT/${coinUrl}" target="_blank" rel="noopener" style="color: #2ea6ff; text-decoration: none; font-weight: 600;">↗ DeDust</a>
+            ${links}
           </div>` : '';
 
         container.innerHTML += `

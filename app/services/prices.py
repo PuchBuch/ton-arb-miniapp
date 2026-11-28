@@ -4,6 +4,7 @@ import binascii
 import json
 import logging
 import time
+from urllib.parse import quote
 
 import aiohttp
 
@@ -45,6 +46,28 @@ COIN_LABELS = {"TON": "GRAM (ex-TON)"}
 
 def coin_label(coin: str) -> str:
     return COIN_LABELS.get(coin, coin)
+
+# ---------- ссылки на DEX ----------
+# Жетоны (в т.ч. USDT) — только по адресу контракта из TON_JETTONS: тикер может принадлежать
+# поддельному жетону. Нативный актив адреса-жетона не имеет, у каждого DEX свой идентификатор:
+# - STON.fi: API отдаёт нативный актив как symbol "GRAM" с default_symbol=true —
+#   тикер однозначно указывает на канонический актив (так же в гайде STON.fi: ft=GRAM)
+# - DeDust: в /v2/pools нативный актив — type "native", metadata.symbol "TON"
+DEX_NATIVE_LINK_ID = {"stonfi": "GRAM", "dedust": "TON"}
+
+def dex_asset_id(dex: str, coin: str) -> str:
+    if coin == "TON":
+        return DEX_NATIVE_LINK_ID[dex]
+    return TON_JETTONS[coin]
+
+def dex_links(coin: str) -> dict:
+    """Ссылки на свап USDT → coin на STON.fi и DeDust по адресам контрактов."""
+    usdt = TON_JETTONS["USDT"]
+    return {
+        "stonfi": "https://app.ston.fi/swap?chartVisible=false"
+                  f"&ft={quote(usdt, safe='')}&tt={quote(dex_asset_id('stonfi', coin), safe='')}",
+        "dedust": f"https://dedust.io/swap/{quote(usdt, safe='')}/{quote(dex_asset_id('dedust', coin), safe='')}",
+    }
 
 _TARGET_SYMBOLS = {f"{CEX_SYMBOLS.get(c, c)}USDT": c for c in ALL_COINS if is_cex_listed(c)}
 
@@ -476,6 +499,7 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
         "type": "ton_dex",
         "coin": coin,
         "coin_label": coin_label(coin),
+        "links": dex_links(coin),
         "cex_name": cex_label if listed else None,
         "cex_price": round(cex_quote["last"], 6) if cex_quote else None,
         "ston_price": round(volume_usdt / coins_from_ston, 6) if coins_from_ston else None,
