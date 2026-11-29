@@ -131,35 +131,62 @@ async def fetch_cex_prices(session: aiohttp.ClientSession) -> dict:
     bybit, okx = await asyncio.gather(_fetch_bybit(session), _fetch_okx(session))
     return {"bybit": bybit, "okx": okx}
 
-async def simulate_stonfi(session: aiohttp.ClientSession, offer_coin: str, ask_coin: str, amount: float) -> float:
-    if amount <= 0 or offer_coin not in TON_JETTONS or ask_coin not in TON_JETTONS:
-        return 0.0
-    units = int(amount * (10 ** DECIMALS[offer_coin]))
-    url = (
-        f"https://api.ston.fi/v1/swap/simulate?"
-        f"offer_address={TON_JETTONS[offer_coin]}&"
-        f"ask_address={TON_JETTONS[ask_coin]}&"
-        f"units={units}&slippage_tolerance=0.01"
-    )
+# Роутеры STON.fi v1 и v2. Параметр dex_version у /v1/swap/simulate — номер версии
+# (DexMajorVersion в api.ston.fi/api-doc/openapi.json; "v2" сервер отклоняет с 400).
+#
+# Сравнение 29.11.2026 (ask_units, 100 и 1000 USDT в обе стороны):
+#   GRAM: v2 лучше v1 — покупка +0.34 %, продажа +0.06 %; без dex_version API
+#         выбирает v2 для покупки, но v1 для продажи (т.е. не всегда лучший)
+#   NOT:  пул v2 почти пустой — хуже v1 на ~99.5 %
+#   DOGS: пула v2 нет (HTTP 400, "1010: Could not find pool address")
+# Поэтому запрашиваем обе версии и берём лучший выход.
+STON_DEX_VERSIONS = (1, 2)
+STON_NO_POOL_ERROR = "1010:"  # пула для этой версии нет — штатная ситуация
+
+async def _simulate_stonfi_version(session: aiohttp.ClientSession, offer_coin: str, ask_coin: str,
+                                   amount: float, dex_version: int) -> tuple[float, str | None]:
+    """Симуляция через роутер конкретной версии: (выход, "v1"/"v2") или (0.0, None)."""
+    query = urlencode({
+        "offer_address": TON_JETTONS[offer_coin],
+        "ask_address": TON_JETTONS[ask_coin],
+        "units": int(amount * (10 ** DECIMALS[offer_coin])),
+        "slippage_tolerance": "0.01",
+        "dex_version": dex_version,
+    })
     try:
-        async with session.post(url, timeout=5) as resp:
+        async with session.post(f"https://api.ston.fi/v1/swap/simulate?{query}", timeout=5) as resp:
             body = await resp.text()
             if resp.status != 200:
-                logger.warning(
-                    "STON.fi simulate %s→%s failed: HTTP %s, body: %s",
-                    offer_coin, ask_coin, resp.status, body[:500],
+                level = logging.DEBUG if STON_NO_POOL_ERROR in body else logging.WARNING
+                logger.log(
+                    level, "STON.fi simulate v%s %s→%s failed: HTTP %s, body: %s",
+                    dex_version, offer_coin, ask_coin, resp.status, body[:500],
                 )
-                return 0.0
+                return 0.0, None
             try:
-                return int(json.loads(body)["ask_units"]) / (10 ** DECIMALS[ask_coin])
+                data = json.loads(body)
+                ask_amount = int(data["ask_units"]) / (10 ** DECIMALS[ask_coin])
+                major = (data.get("router") or {}).get("major_version", dex_version)
+                return ask_amount, f"v{major}"
             except (ValueError, KeyError, TypeError):
                 logger.warning(
-                    "STON.fi simulate %s→%s: unexpected response, body: %s",
-                    offer_coin, ask_coin, body[:500],
+                    "STON.fi simulate v%s %s→%s: unexpected response, body: %s",
+                    dex_version, offer_coin, ask_coin, body[:500],
                 )
     except Exception:
-        logger.exception("STON.fi simulate %s→%s request error", offer_coin, ask_coin)
-    return 0.0
+        logger.exception("STON.fi simulate v%s %s→%s request error", dex_version, offer_coin, ask_coin)
+    return 0.0, None
+
+async def simulate_stonfi(session: aiohttp.ClientSession, offer_coin: str, ask_coin: str,
+                          amount: float) -> tuple[float, str | None]:
+    """Лучший выход STON.fi среди роутеров v1/v2: (выход, использованный роутер) или (0.0, None)."""
+    if amount <= 0 or offer_coin not in TON_JETTONS or ask_coin not in TON_JETTONS:
+        return 0.0, None
+    results = await asyncio.gather(*(
+        _simulate_stonfi_version(session, offer_coin, ask_coin, amount, v) for v in STON_DEX_VERSIONS
+    ))
+    best = max(results, key=lambda r: r[0])
+    return best if best[0] > 0 else (0.0, None)
 
 def amm_out(amount_in: float, reserve_in: float, reserve_out: float, fee: float) -> float:
     """Выход свапа в пуле x*y=k: комиссия удерживается со входа."""
@@ -453,8 +480,8 @@ def pick_ton_price(cex_prices: dict, dedust_routes: dict) -> float | None:
             return quote["last"]
     return dedust_ton_price(dedust_routes)
 
-async def _skip() -> float:
-    return 0.0
+async def _skip() -> tuple[float, None]:
+    return 0.0, None
 
 async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: str | None,
                            cex_quote: dict | None, dedust_routes: dict, volume_usdt: float,
@@ -464,7 +491,7 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
     has_cex = has_book(cex_quote)
     coins_from_cex = (volume_usdt * (1 - CEX_FEE) - WITHDRAW_FEE) / cex_quote["ask"] if has_cex else 0.0
     # Независимые симуляции STON.fi — параллельно
-    usdt_ston, coins_from_ston = await asyncio.gather(
+    (usdt_ston, router_sell), (coins_from_ston, router_buy) = await asyncio.gather(
         simulate_stonfi(session, coin, "USDT", coins_from_cex) if has_cex else _skip(),
         simulate_stonfi(session, "USDT", coin, volume_usdt - gas_ston),
     )
@@ -477,6 +504,7 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
 
     # Свапы на DeDust считаются по x*y=k с комиссией пула (учитывают price impact)
     p1 = p2 = None
+    router_back = None
     route = dedust_routes.get(coin)
     if route:
         gas_dedust = gas_usdt(dedust_gas_ton(route), ton_price)
@@ -485,15 +513,19 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
             p1 = (usdt_dedust - gas_dedust) - volume_usdt
         coins_from_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "buy"), "USDT", volume_usdt - gas_dedust)
         if coins_from_dedust > 0:
-            usdt_back_ston = await simulate_stonfi(session, coin, "USDT", coins_from_dedust)
+            usdt_back_ston, router_back = await simulate_stonfi(session, coin, "USDT", coins_from_dedust)
             if usdt_back_ston:
                 p2 = (usdt_back_ston - gas_ston) - volume_usdt
 
-    options = [(p, label) for p, label in ((p1, "STON.fi → DeDust"), (p2, "DeDust → STON.fi")) if p is not None]
+    options = [
+        (p, label, router)
+        for p, label, router in ((p1, "STON.fi → DeDust", router_buy), (p2, "DeDust → STON.fi", router_back))
+        if p is not None
+    ]
     if options:
-        profit_dex_to_dex, dex_route = max(options, key=lambda o: o[0])
+        profit_dex_to_dex, dex_route, router_dex = max(options, key=lambda o: o[0])
     else:
-        profit_dex_to_dex, dex_route = None, "STON.fi ↔ DeDust"
+        profit_dex_to_dex, dex_route, router_dex = None, "STON.fi ↔ DeDust", None
 
     route1_pct, route1_usdt = _profit_fields(profit_cex_ston, volume_usdt)
     route2_pct, route2_usdt = _profit_fields(profit_ston_cex, volume_usdt)
@@ -518,6 +550,10 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
         "route3_label": f"DEX ({dex_route})",
         "route3_pct": route3_pct,
         "route3_usdt": route3_usdt,
+        # какой роутер STON.fi (v1/v2) дал лучший результат в маршруте; None — STON.fi не участвовал
+        "route1_ston_router": router_sell if profit_cex_ston is not None else None,
+        "route2_ston_router": router_buy if profit_ston_cex is not None else None,
+        "route3_ston_router": router_dex,
         # unix-время самых старых резервов DeDust в маршруте; API превращает его в возраст
         "dedust_reserves_at": route_reserves_at(route) if route else None,
     }

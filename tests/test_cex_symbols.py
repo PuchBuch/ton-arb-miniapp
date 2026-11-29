@@ -66,7 +66,7 @@ def test_x_not_requested_on_cex():
 
 def test_x_row_has_only_dex_route(monkeypatch):
     async def ston(session, offer, ask, amount):
-        return amount * 0.01 if ask == "USDT" else amount / 0.01
+        return (amount * 0.01 if ask == "USDT" else amount / 0.01), "v1"
 
     monkeypatch.setattr(P, "simulate_stonfi", ston)
     routes = {"X": [{"address": "x", "assets": ("X", "USDT"), "reserves": (1e8, 1e6), "fee": 0.0025}]}
@@ -78,7 +78,7 @@ def test_x_row_has_only_dex_route(monkeypatch):
 def test_listed_coin_without_quote_keeps_cex_rows(monkeypatch):
     """Временное отсутствие котировки ≠ отсутствие листинга: строки остаются, «нет данных»."""
     async def ston(session, offer, ask, amount):
-        return 1.0
+        return 1.0, "v1"
 
     monkeypatch.setattr(P, "simulate_stonfi", ston)
     r = asyncio.run(P._dex_coin_result(None, "NOT", None, None, {}, 1000.0, 1.0))

@@ -18,15 +18,16 @@ ROUTES = {"NOT": [{"address": "pool", "assets": ("NOT", "USDT"),
 class FakeSton:
     """Свап по фиксированному курсу; fail={"sell"/"buy"} — эти направления возвращают 0."""
 
-    def __init__(self, fail=()):
+    def __init__(self, fail=(), router="v1"):
         self.fail = set(fail)
+        self.router = router
         self.calls = []
 
     async def __call__(self, session, offer, ask, amount):
         self.calls.append((offer, ask, amount))
         if ask == "USDT":
-            return 0.0 if "sell" in self.fail else amount * NOT_PRICE
-        return 0.0 if "buy" in self.fail else amount / NOT_PRICE
+            return (0.0, None) if "sell" in self.fail else (amount * NOT_PRICE, self.router)
+        return (0.0, None) if "buy" in self.fail else (amount / NOT_PRICE, self.router)
 
 
 def run(monkeypatch, ston, quote=QUOTE, routes=ROUTES, cex_name="Bybit", ton_price=TON_PRICE):
