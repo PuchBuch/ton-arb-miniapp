@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import math
 import time
 from datetime import datetime, timezone
@@ -8,12 +9,14 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
-from app.config import settings
+from app.config import settings, setup_logging
 from app.bot import bot, dp
 from app.database import init_db, add_alert, get_user_alerts, delete_alert, MAX_ALERTS_PER_USER
 from app.security import verify_telegram_init_data
 from app.services.prices import ALERT_COINS, coin_label, fetch_cex_prices, calculate_full_arbitrage
 from app.services.alerts import process_price_alerts
+
+logger = logging.getLogger(__name__)
 
 async def background_worker():
     async with aiohttp.ClientSession() as session:
@@ -21,12 +24,13 @@ async def background_worker():
             try:
                 cex = await fetch_cex_prices(session)
                 await process_price_alerts(bot, cex)
-            except Exception as e:
-                print(f"Worker error: {e}")
+            except Exception:
+                logger.exception("Alerts worker error")
             await asyncio.sleep(15)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    setup_logging()  # уровень из LOG_LEVEL, по умолчанию INFO
     await init_db()
     worker_task = asyncio.create_task(background_worker())
     bot_task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))

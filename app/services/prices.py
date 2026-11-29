@@ -108,7 +108,7 @@ async def _fetch_bybit(session: aiohttp.ClientSession) -> dict:
                     if quote:
                         quotes[coin] = quote
     except Exception as e:
-        print(f"Bybit fetch error: {e}")
+        logger.warning("Bybit fetch error: %s", e)
     return quotes
 
 async def _fetch_okx(session: aiohttp.ClientSession) -> dict:
@@ -123,7 +123,7 @@ async def _fetch_okx(session: aiohttp.ClientSession) -> dict:
                     if quote:
                         quotes[coin] = quote
     except Exception as e:
-        print(f"OKX fetch error: {e}")
+        logger.warning("OKX fetch error: %s", e)
     return quotes
 
 async def fetch_cex_prices(session: aiohttp.ClientSession) -> dict:
