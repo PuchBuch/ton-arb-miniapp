@@ -11,33 +11,89 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings, setup_logging
 from app.bot import bot, dp
-from app.database import init_db, add_alert, get_user_alerts, delete_alert, MAX_ALERTS_PER_USER
+from app.database import (
+    MAX_ALERTS_PER_USER,
+    add_alert,
+    add_spread_alert,
+    delete_alert,
+    delete_spread_alert,
+    get_user_alerts,
+    get_user_spread_alerts,
+    init_db,
+)
 from app.security import verify_telegram_init_data
-from app.services.prices import ALERT_COINS, coin_label, fetch_cex_prices, calculate_full_arbitrage
-from app.services.alerts import process_price_alerts
+from app.services.prices import (
+    ALERT_COINS,
+    ALL_COINS,
+    calculate_full_arbitrage,
+    coin_label,
+    fetch_cex_prices,
+    shutdown_dedust_tasks,
+)
+from app.services.alerts import (
+    persist_latest_prices,
+    process_price_alerts,
+    process_spread_alerts,
+    restore_price_history,
+)
 
 logger = logging.getLogger(__name__)
 
-async def background_worker():
-    async with aiohttp.ClientSession() as session:
+_http_session: aiohttp.ClientSession | None = None
+
+def _log_task_failure(name: str):
+    def _done(task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("Фоновая задача %s завершилась с ошибкой", name, exc_info=exc)
+    return _done
+
+async def background_worker(session: aiohttp.ClientSession | None = None):
+    owns_session = session is None
+    if owns_session:
+        session = aiohttp.ClientSession()
+    tick = 0
+    try:
         while True:
             try:
                 cex = await fetch_cex_prices(session)
                 await process_price_alerts(bot, cex)
+                await persist_latest_prices()
+                if tick % 4 == 0:
+                    await process_spread_alerts(bot, session)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception("Alerts worker error")
+            tick += 1
             await asyncio.sleep(15)
+    finally:
+        if owns_session:
+            await session.close()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _http_session
     setup_logging()  # уровень из LOG_LEVEL, по умолчанию INFO
     await init_db()
-    worker_task = asyncio.create_task(background_worker())
+    await restore_price_history()
+    _http_session = aiohttp.ClientSession()
+    worker_task = asyncio.create_task(background_worker(_http_session))
+    worker_task.add_done_callback(_log_task_failure("background_worker"))
     bot_task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
-    yield
-    worker_task.cancel()
-    bot_task.cancel()
-    await bot.session.close()
+    bot_task.add_done_callback(_log_task_failure("bot_polling"))
+    try:
+        yield
+    finally:
+        worker_task.cancel()
+        bot_task.cancel()
+        await asyncio.gather(worker_task, bot_task, return_exceptions=True)
+        await shutdown_dedust_tasks()
+        await _http_session.close()
+        _http_session = None
+        await bot.session.close()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -54,6 +110,19 @@ class CreateAlertBody(BaseModel):
         # только монеты с ценой на CEX: по остальным (X) алерт никогда бы не сработал
         if v not in ALERT_COINS:
             raise ValueError(f"coin must be one of: {', '.join(ALERT_COINS)}")
+        return v
+
+class CreateSpreadAlertBody(BaseModel):
+    coin: str
+    min_pct: float = Field(ge=0.1, le=50, allow_inf_nan=False)
+    volume: float = Field(ge=50, le=1_000_000, allow_inf_nan=False)
+
+    @field_validator("coin")
+    @classmethod
+    def coin_supported(cls, v: str) -> str:
+        v = v.strip().upper()
+        if v not in ALL_COINS:
+            raise ValueError(f"coin must be one of: {', '.join(ALL_COINS)}")
         return v
 
 @app.get("/", response_class=HTMLResponse)
@@ -131,8 +200,11 @@ async def api_spreads(volume: float = 1000.0, x_telegram_init_data: str = Header
         cached = _spreads_cache.get(key)
         if cached and time.monotonic() - cached[0] < SPREADS_TTL:
             return with_reserves_age(cached[1], time.time())
-        async with aiohttp.ClientSession() as session:
-            spreads = await calculate_full_arbitrage(session, volume_usdt=float(key))
+        if _http_session is not None and not _http_session.closed:
+            spreads = await calculate_full_arbitrage(_http_session, volume_usdt=float(key))
+        else:
+            async with aiohttp.ClientSession() as session:
+                spreads = await calculate_full_arbitrage(session, volume_usdt=float(key))
         payload = {
             "spreads": spreads,
             "volume": key,
@@ -162,4 +234,26 @@ async def api_create_alert(body: CreateAlertBody, x_telegram_init_data: str = He
 async def api_delete_alert(alert_id: int, x_telegram_init_data: str = Header(default="")):
     user = verify_telegram_init_data(x_telegram_init_data)
     await delete_alert(alert_id, user["id"])
+    return {"status": "ok"}
+
+@app.get("/api/spread-alerts")
+async def api_list_spread_alerts(x_telegram_init_data: str = Header(default="")):
+    user = verify_telegram_init_data(x_telegram_init_data)
+    alerts = await get_user_spread_alerts(user["id"])
+    return {"alerts": [{**a, "coin_label": coin_label(a["coin"])} for a in alerts]}
+
+@app.post("/api/spread-alerts")
+async def api_create_spread_alert(body: CreateSpreadAlertBody, x_telegram_init_data: str = Header(default="")):
+    user = verify_telegram_init_data(x_telegram_init_data)
+    if not await add_spread_alert(user["id"], body.coin, body.min_pct, body.volume):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Не больше {MAX_ALERTS_PER_USER} правил на пользователя",
+        )
+    return {"status": "ok"}
+
+@app.delete("/api/spread-alerts/{alert_id}")
+async def api_delete_spread_alert(alert_id: int, x_telegram_init_data: str = Header(default="")):
+    user = verify_telegram_init_data(x_telegram_init_data)
+    await delete_spread_alert(alert_id, user["id"])
     return {"status": "ok"}

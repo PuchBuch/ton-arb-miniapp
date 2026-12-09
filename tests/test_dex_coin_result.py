@@ -54,7 +54,7 @@ def test_ston_to_cex_sells_at_bid(monkeypatch):
     profit = coins * QUOTE["bid"] * (1 - P.CEX_FEE) - VOLUME
     assert r["route2_label"] == "STON.fi → Bybit"
     assert r["route2_usdt"] == round(profit, 2)
-    assert r["ston_price"] == round(VOLUME / coins, 6)
+    assert r["ston_price"] == P._round_price((VOLUME - GAS_STON) / coins)
 
 
 def test_dex_to_dex_picks_better_direction(monkeypatch):
@@ -149,3 +149,29 @@ def test_pick_ton_price_prefers_cex_then_dedust():
     assert P.pick_ton_price({"okx": {"TON": {"last": 1.3, "bid": None, "ask": None}}}, dedust) == 1.3
     assert P.pick_ton_price({"bybit": {}, "okx": {}}, dedust) == pytest.approx(1.5)
     assert P.pick_ton_price({}, {}) is None
+
+
+def test_best_cex_picked_per_direction(monkeypatch):
+    """Покупка на CEX идёт с биржи с меньшим ask, продажа — с большим bid."""
+    monkeypatch.setattr(P, "simulate_stonfi", FakeSton())
+    quotes = {
+        "Bybit": {"last": 0.00030, "bid": 0.000305, "ask": 0.000306},  # выгоднее продавать
+        "OKX": {"last": 0.00029, "bid": 0.000291, "ask": 0.000292},    # выгоднее покупать
+    }
+    r = asyncio.run(P._dex_coin_result(
+        None, "NOT", None, None, ROUTES, VOLUME, TON_PRICE, cex_quotes=quotes
+    ))
+    assert r["route1_label"] == "OKX → STON.fi"
+    assert r["route2_label"] == "STON.fi → Bybit"
+
+
+def test_cex_cex_route3_fields_are_none():
+    r = P._cex_cex_result(
+        "BTC",
+        {"last": 60000.0, "bid": 59990.0, "ask": 60010.0},
+        {"last": 60050.0, "bid": 60040.0, "ask": 60060.0},
+        VOLUME,
+    )
+    assert r["route3_label"] is None
+    assert r["route3_pct"] is None
+    assert r["route3_usdt"] is None

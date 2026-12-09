@@ -93,12 +93,12 @@
       <span>Объем входа (USDT):</span>
       <input type="number" id="volumeInput" value="1000" min="50" step="50" style="width: 110px;" />
     </div>
-    <button class="primary" onclick="loadSpreads()">Рассчитать спред с учетом газа</button>
+    <button id="calcBtn" class="primary" onclick="loadSpreads()">Рассчитать спред с учетом газа</button>
   </div>
 
   <!-- Фильтры категорий -->
   <div class="tabs">
-    <div class="tab active" onclick="setFilter('all', this)">Все (9)</div>
+    <div id="tabAll" class="tab active" onclick="setFilter('all', this)">Все</div>
     <div class="tab" onclick="setFilter('ton_dex', this)">TON DEX</div>
     <div class="tab" onclick="setFilter('cex_cex', this)">ТОП-крипта</div>
   </div>
@@ -129,6 +129,29 @@
     <div id="alertsList" style="margin-top: 12px;"></div>
   </div>
 
+  <!-- Алерты на арбитражный спред -->
+  <div class="card">
+    <h2>⚖️ Алерты на арбитражный спред (≥ X%)</h2>
+    <div class="row">
+      <select id="spreadAlertCoin">
+        <option value="TON">GRAM (ex-TON)</option>
+        <option value="NOT">NOT</option>
+        <option value="DOGS">DOGS</option>
+        <option value="HMSTR">HMSTR</option>
+        <option value="CATI">CATI</option>
+        <option value="X">X</option>
+        <option value="BTC">BTC</option>
+        <option value="ETH">ETH</option>
+        <option value="SOL">SOL</option>
+      </select>
+      <input type="number" id="spreadAlertPct" value="1.5" step="0.1" min="0.1" max="50" style="width: 60px;" /> %
+      <span>при</span>
+      <input type="number" id="spreadAlertVol" value="1000" step="50" min="50" max="1000000" style="width: 75px;" /> $
+    </div>
+    <button class="primary" onclick="createSpreadAlert()">Следить за спредом</button>
+    <div id="spreadAlertsList" style="margin-top: 12px;"></div>
+  </div>
+
   <div class="disclaimer">
     Информационно-аналитический сервис (Marktdaten-Aggregator / Keine Anlageberatung). Подключение кошелька работает в режиме чтения публичного баланса (Read-Only). Расчеты учитывают комиссии бирж, пулов STON.fi / DeDust и газ сети TON, но не гарантируют фиксацию прибыли из-за волатильности.
   </div>
@@ -139,6 +162,7 @@
 
     let cachedSpreads = [];
     let currentFilter = 'all';
+    let spreadsController = null;
 
     // Инициализация TON Connect UI
     const tonConnectUI = new TON_CONNECT_UI.TonConnectUI({
@@ -186,8 +210,10 @@
       })[ch]);
     }
 
-    function fmtSpread(pct, usdt) {
-      if (pct === null || pct === undefined) return '<span class="muted">нет данных</span>';
+    function fmtSpread(pct, usdt, depthShort) {
+      if (pct === null || pct === undefined) {
+        return depthShort ? '<span class="neg">мало стакана</span>' : '<span class="muted">нет данных</span>';
+      }
       const cls = pct > 0 ? 'pos' : 'neg';
       const sign = pct > 0 ? '+' : '';
       return `<span class="${cls}">${sign}${esc(pct)}% (${sign}${esc(usdt)} $)</span>`;
@@ -239,12 +265,16 @@
           ? (s.cex_name ? `${esc(s.cex_name)}: ${firstPrice}` : '')
           : `Bybit: ${firstPrice}`;
         const pricesLine = [firstLabel, secondLabel].filter(Boolean).join(' | ');
-        const routeRow = (label, pct, usdt) => label ? `
-          <div class="row">
-            <span>${esc(label)}:</span>
-            ${fmtSpread(pct, usdt)}
-          </div>` : '';
-        const thirdRow = routeRow(s.route3_label, s.route3_pct, s.route3_usdt) + dedustStaleNote(s);
+        const routeRow = (label, pct, usdt, depthShort, suspended) => {
+          if (!label) return '';
+          const suspTag = suspended ? ' <span class="neg">(сеть закрыта)</span>' : '';
+          return `
+            <div class="row">
+              <span>${esc(label)}${suspTag}:</span>
+              ${fmtSpread(pct, usdt, depthShort)}
+            </div>`;
+        };
+        const thirdRow = routeRow(s.route3_label, s.route3_pct, s.route3_usdt, false, false) + dedustStaleNote(s);
         // Ссылки строит сервер по адресам контрактов (не по тикерам)
         const links = s.type === 'ton_dex' ? [
           dexLink(s.links && s.links.stonfi, 'app.ston.fi', '↗ STON.fi'),
@@ -261,8 +291,8 @@
               <strong>${esc(s.coin_label || s.coin)} / USDT</strong>
               <span class="muted">${pricesLine}</span>
             </div>
-            ${routeRow(s.route1_label, s.route1_pct, s.route1_usdt)}
-            ${routeRow(s.route2_label, s.route2_pct, s.route2_usdt)}
+            ${routeRow(s.route1_label, s.route1_pct, s.route1_usdt, s.route1_depth_short, s.route1_suspended)}
+            ${routeRow(s.route2_label, s.route2_pct, s.route2_usdt, s.route2_depth_short, s.route2_suspended)}
             ${thirdRow}
             ${dexLinks}
           </div>
@@ -271,36 +301,59 @@
     }
 
     async function loadSpreads() {
-      const vol = document.getElementById('volumeInput').value || 1000;
+      const vol = Number(document.getElementById('volumeInput').value || 1000);
       const container = document.getElementById('spreadsContainer');
+      const btn = document.getElementById('calcBtn');
+      const defaultBtnText = 'Рассчитать спред с учетом газа';
       if (!tg.initData) {
         container.innerHTML = '<div class="card muted">Откройте приложение через бота в Telegram.</div>';
         return;
       }
+      if (!Number.isFinite(vol) || vol <= 0 || vol > 1000000) {
+        container.innerHTML = '<div class="card neg">Введите корректный объём от 1 до 1 000 000 USDT.</div>';
+        return;
+      }
+      if (spreadsController) spreadsController.abort();
+      const controller = new AbortController();
+      spreadsController = controller;
+
+      btn.disabled = true;
+      btn.textContent = 'Симуляция...';
       container.innerHTML = '<div class="card muted">Симуляция пулов STON.fi и DeDust...</div>';
 
       const meta = document.getElementById('spreadsMeta');
       meta.textContent = '';
 
-      let res;
       try {
-        res = await fetch(`/api/spreads?volume=${encodeURIComponent(vol)}`, { headers: authHeaders() });
-      } catch (e) {
-        container.innerHTML = '<div class="card neg">Ошибка загрузки данных: нет связи с сервером.</div>';
-        return;
-      }
-      if (res.status === 401) {
-        container.innerHTML = '<div class="card neg">Сессия устарела. Перезапустите приложение через бота.</div>';
-        return;
-      }
-      try {
+        let res;
+        try {
+          res = await fetch(`/api/spreads?volume=${encodeURIComponent(vol)}`, {
+            headers: authHeaders(),
+            signal: controller.signal
+          });
+        } catch (e) {
+          if (e.name === 'AbortError') return;
+          container.innerHTML = '<div class="card neg">Ошибка загрузки данных: нет связи с сервером.</div>';
+          return;
+        }
+        if (res.status === 401) {
+          container.innerHTML = '<div class="card neg">Сессия устарела. Перезапустите приложение через бота.</div>';
+          return;
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         cachedSpreads = data.spreads || [];
+        document.getElementById('tabAll').textContent = `Все (${cachedSpreads.length})`;
         meta.textContent = formatMeta(data);
         renderSpreads();
       } catch (e) {
+        if (e.name === 'AbortError') return;
         container.innerHTML = '<div class="card neg">Ошибка загрузки данных</div>';
+      } finally {
+        if (spreadsController === controller) {
+          btn.disabled = false;
+          btn.textContent = defaultBtnText;
+        }
       }
     }
 
@@ -379,8 +432,74 @@
       loadAlerts();
     }
 
+    async function loadSpreadAlerts() {
+      if (!tg.initData) return;
+      try {
+        const res = await fetch('/api/spread-alerts', { headers: authHeaders() });
+        const data = await res.json();
+        const list = document.getElementById('spreadAlertsList');
+        if (!data.alerts.length) {
+          list.innerHTML = '<div class="muted">Активных спред-алертов пока нет.</div>';
+          return;
+        }
+        list.innerHTML = data.alerts.map(a => `
+          <div class="row" style="border-top: 1px solid #333; padding-top: 8px;">
+            <span><b>${esc(a.coin_label || a.coin)}</b>: спред ≥ ${esc(a.min_pct)}% (${esc(a.volume)} $)</span>
+            <button class="del-btn" onclick="deleteSpreadAlert(${Number(a.id)})">Удалить</button>
+          </div>
+        `).join('');
+      } catch (e) {}
+    }
+
+    async function createSpreadAlert() {
+      if (!tg.initData) {
+        tg.showAlert('Откройте приложение через бота в Telegram.');
+        return;
+      }
+      const payload = {
+        coin: document.getElementById('spreadAlertCoin').value,
+        min_pct: parseFloat(document.getElementById('spreadAlertPct').value),
+        volume: parseFloat(document.getElementById('spreadAlertVol').value)
+      };
+      let res;
+      try {
+        res = await fetch('/api/spread-alerts', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify(payload)
+        });
+      } catch (e) {
+        tg.HapticFeedback.notificationOccurred('error');
+        tg.showAlert('Не удалось добавить спред-алерт: нет связи с сервером.');
+        return;
+      }
+      if (res.ok) {
+        loadSpreadAlerts();
+        tg.HapticFeedback.notificationOccurred('success');
+        return;
+      }
+
+      let message;
+      if (res.status === 422) {
+        message = 'Проверьте значения: % от 0.1 до 50, объём от 50 до 1 000 000.';
+      } else if (res.status === 401 || res.status === 403) {
+        message = 'Сессия устарела. Перезапустите приложение через бота.';
+      } else {
+        const body = await res.json().catch(() => ({}));
+        message = typeof body.detail === 'string' ? body.detail : `Ошибка сервера (${res.status})`;
+      }
+      tg.HapticFeedback.notificationOccurred('error');
+      tg.showAlert(`Не удалось добавить спред-алерт. ${message}`);
+    }
+
+    async function deleteSpreadAlert(id) {
+      await fetch(`/api/spread-alerts/${id}`, { method: 'DELETE', headers: authHeaders() });
+      loadSpreadAlerts();
+    }
+
     loadSpreads();
     loadAlerts();
+    loadSpreadAlerts();
   </script>
 </body>
 </html>

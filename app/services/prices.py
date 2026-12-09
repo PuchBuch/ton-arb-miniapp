@@ -1,6 +1,9 @@
 import asyncio
 import base64
 import binascii
+from datetime import datetime, timezone
+import hashlib
+import hmac
 import json
 import logging
 import time
@@ -130,6 +133,254 @@ async def fetch_cex_prices(session: aiohttp.ClientSession) -> dict:
     """{"bybit": {coin: quote}, "okx": {coin: quote}}, quote = {"last", "bid", "ask"}."""
     bybit, okx = await asyncio.gather(_fetch_bybit(session), _fetch_okx(session))
     return {"bybit": bybit, "okx": okx}
+
+def parse_book_levels(raw_levels: list) -> list[tuple[float, float]]:
+    """Парсит уровни стакана [[price, size, ...], ...] → [(price, size), ...]."""
+    levels = []
+    for entry in raw_levels or []:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+            continue
+        price = _to_price(entry[0])
+        size = _to_price(entry[1])
+        if price is not None and size is not None:
+            levels.append((price, size))
+    return levels
+
+def fill_buy_orderbook(asks: list[tuple[float, float]], usdt_amount: float) -> tuple[float, float] | None:
+    """Покупка по стакану asks (по возрастанию цены) на сумму usdt_amount.
+
+    Возвращает (куплено_монет, средняя_цена) или None, если глубина стакана меньше объёма.
+    """
+    if usdt_amount <= 0 or not asks:
+        return None
+    remaining = usdt_amount
+    coins = 0.0
+    for price, size in asks:
+        if price <= 0 or size <= 0:
+            continue
+        level_usdt = price * size
+        if remaining <= level_usdt:
+            coins += remaining / price
+            remaining = 0.0
+            break
+        coins += size
+        remaining -= level_usdt
+    if remaining > 1e-9 or coins <= 0:
+        return None
+    return coins, usdt_amount / coins
+
+def fill_sell_orderbook(bids: list[tuple[float, float]], coin_amount: float) -> tuple[float, float] | None:
+    """Продажа coin_amount по стакану bids (по убыванию цены).
+
+    Возвращает (получено_usdt, средняя_цена) или None, если глубина стакана меньше объёма.
+    """
+    if coin_amount <= 0 or not bids:
+        return None
+    remaining = coin_amount
+    usdt = 0.0
+    for price, size in bids:
+        if price <= 0 or size <= 0:
+            continue
+        if remaining <= size:
+            usdt += remaining * price
+            remaining = 0.0
+            break
+        usdt += size * price
+        remaining -= size
+    if remaining > 1e-9 or usdt <= 0:
+        return None
+    return usdt, usdt / coin_amount
+
+async def _fetch_bybit_orderbook(session: aiohttp.ClientSession, coin: str) -> tuple[list, list] | None:
+    cex_ticker = CEX_SYMBOLS.get(coin, coin)
+    if not cex_ticker:
+        return None
+    url = f"https://api.bybit.com/v5/market/orderbook?category=spot&symbol={cex_ticker}USDT&limit=50"
+    try:
+        async with session.get(url, timeout=5) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json()
+            res = data.get("result") or {}
+            return parse_book_levels(res.get("b")), parse_book_levels(res.get("a"))
+    except Exception as e:
+        logger.debug("Bybit orderbook %s error: %s", coin, e)
+    return None
+
+async def _fetch_okx_orderbook(session: aiohttp.ClientSession, coin: str) -> tuple[list, list] | None:
+    cex_ticker = CEX_SYMBOLS.get(coin, coin)
+    if not cex_ticker:
+        return None
+    url = f"https://www.okx.com/api/v5/market/books?instId={cex_ticker}-USDT&sz=50"
+    try:
+        async with session.get(url, timeout=5) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json()
+            items = data.get("data") or []
+            if not items:
+                return None
+            book = items[0]
+            return parse_book_levels(book.get("bids")), parse_book_levels(book.get("asks"))
+    except Exception as e:
+        logger.debug("OKX orderbook %s error: %s", coin, e)
+    return None
+
+async def attach_cex_orderbooks(session: aiohttp.ClientSession, cex_prices: dict) -> None:
+    """Дозагружает L2-стаканы для монет, присутствующих в тикерах, и прикрепляет bids/asks к quote."""
+    jobs = []
+    for exchange, fetcher in (("bybit", _fetch_bybit_orderbook), ("okx", _fetch_okx_orderbook)):
+        for coin, quote in cex_prices.get(exchange, {}).items():
+            if has_book(quote):
+                jobs.append((exchange, coin, fetcher(session, coin)))
+    if not jobs:
+        return
+    results = await asyncio.gather(*(coro for _, _, coro in jobs), return_exceptions=True)
+    for (exchange, coin, _), res in zip(jobs, results):
+        if isinstance(res, tuple):
+            bids, asks = res
+            cex_prices[exchange][coin]["bids"] = bids
+            cex_prices[exchange][coin]["asks"] = asks
+
+# ---------- опциональный статус ввода/вывода и реальные комиссии вывода ----------
+
+COIN_STATUS_TTL = 120.0
+_coin_status_state = {
+    "bybit": {},
+    "okx": {},
+    "bybit_ts": float("-inf"),
+    "okx_ts": float("-inf"),
+}
+_CEX_TO_INTERNAL = {CEX_SYMBOLS.get(c, c): c for c in ALL_COINS if is_cex_listed(c)}
+
+def _cex_api_credentials() -> dict:
+    from app.config import settings
+    return {
+        "bybit_key": getattr(settings, "BYBIT_API_KEY", "") or "",
+        "bybit_secret": getattr(settings, "BYBIT_API_SECRET", "") or "",
+        "okx_key": getattr(settings, "OKX_API_KEY", "") or "",
+        "okx_secret": getattr(settings, "OKX_API_SECRET", "") or "",
+        "okx_passphrase": getattr(settings, "OKX_PASSPHRASE", "") or "",
+    }
+
+def _pick_chain_info(coin: str, chains: list[dict], *, ton_only: bool) -> dict | None:
+    if not chains:
+        return None
+    if ton_only:
+        ton_chains = [c for c in chains if "TON" in c["chain"].upper()]
+        if not ton_chains:
+            return None
+        chains = ton_chains
+    active = [c for c in chains if c["withdraw_open"] and c["deposit_open"] and c["withdraw_fee"] is not None]
+    pool = active or [c for c in chains if c["withdraw_open"]] or chains
+    return min(pool, key=lambda c: c["withdraw_fee"] if c["withdraw_fee"] is not None else float("inf"))
+
+async def _fetch_bybit_coin_status(session: aiohttp.ClientSession, key: str, secret: str) -> dict:
+    ts = str(int(time.time() * 1000))
+    recv_win = "5000"
+    sign = hmac.new(secret.encode(), f"{ts}{key}{recv_win}".encode(), hashlib.sha256).hexdigest()
+    headers = {
+        "X-BAPI-API-KEY": key,
+        "X-BAPI-TIMESTAMP": ts,
+        "X-BAPI-RECV-WINDOW": recv_win,
+        "X-BAPI-SIGN": sign,
+    }
+    try:
+        async with session.get("https://api.bybit.com/v5/asset/coin/query-info", headers=headers, timeout=5) as resp:
+            if resp.status != 200:
+                logger.warning("Bybit coin query-info: HTTP %s", resp.status)
+                return {}
+            data = await resp.json()
+            if data.get("retCode") != 0:
+                logger.warning("Bybit coin query-info retCode=%s: %s", data.get("retCode"), data.get("retMsg"))
+                return {}
+            statuses = {}
+            for row in (data.get("result") or {}).get("rows") or []:
+                coin = _CEX_TO_INTERNAL.get(row.get("coin"))
+                if not coin:
+                    continue
+                parsed = []
+                for ch in row.get("chains") or []:
+                    fee_raw = ch.get("withdrawFee")
+                    try:
+                        fee = float(fee_raw) if fee_raw not in (None, "") else None
+                    except (TypeError, ValueError):
+                        fee = None
+                    parsed.append({
+                        "chain": f"{ch.get('chain', '')} {ch.get('chainType', '')}",
+                        "deposit_open": ch.get("chainDeposit") == "1",
+                        "withdraw_open": ch.get("chainWithdraw") == "1",
+                        "withdraw_fee": fee,
+                    })
+                picked = _pick_chain_info(coin, parsed, ton_only=(coin in DEX_SUPPORTED_COINS))
+                if picked:
+                    statuses[coin] = picked
+            return statuses
+    except Exception as e:
+        logger.warning("Bybit coin query-info error: %s", e)
+    return {}
+
+async def _fetch_okx_coin_status(session: aiohttp.ClientSession, key: str, secret: str, passphrase: str) -> dict:
+    ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    path = "/api/v5/asset/currencies"
+    sign = base64.b64encode(hmac.new(secret.encode(), f"{ts}GET{path}".encode(), hashlib.sha256).digest()).decode()
+    headers = {
+        "OK-ACCESS-KEY": key,
+        "OK-ACCESS-SIGN": sign,
+        "OK-ACCESS-TIMESTAMP": ts,
+        "OK-ACCESS-PASSPHRASE": passphrase,
+    }
+    try:
+        async with session.get(f"https://www.okx.com{path}", headers=headers, timeout=5) as resp:
+            if resp.status != 200:
+                logger.warning("OKX asset/currencies: HTTP %s", resp.status)
+                return {}
+            data = await resp.json()
+            if data.get("code") != "0":
+                logger.warning("OKX asset/currencies code=%s: %s", data.get("code"), data.get("msg"))
+                return {}
+            grouped: dict[str, list[dict]] = {}
+            for ch in data.get("data") or []:
+                coin = _CEX_TO_INTERNAL.get(ch.get("ccy"))
+                if not coin:
+                    continue
+                fee_raw = ch.get("minFee")
+                try:
+                    fee = float(fee_raw) if fee_raw not in (None, "") else None
+                except (TypeError, ValueError):
+                    fee = None
+                grouped.setdefault(coin, []).append({
+                    "chain": ch.get("chain") or "",
+                    "deposit_open": bool(ch.get("canDep")),
+                    "withdraw_open": bool(ch.get("canWd")),
+                    "withdraw_fee": fee,
+                })
+            statuses = {}
+            for coin, chains in grouped.items():
+                picked = _pick_chain_info(coin, chains, ton_only=(coin in DEX_SUPPORTED_COINS))
+                if picked:
+                    statuses[coin] = picked
+            return statuses
+    except Exception as e:
+        logger.warning("OKX asset/currencies error: %s", e)
+    return {}
+
+async def get_cex_coin_statuses(session: aiohttp.ClientSession) -> dict:
+    """{"bybit": {coin: info}, "okx": {coin: info}} с кэшем на 120 с (пусто, если ключи не заданы)."""
+    creds = _cex_api_credentials()
+    now = time.monotonic()
+    tasks = {}
+    if creds["bybit_key"] and creds["bybit_secret"] and now - _coin_status_state["bybit_ts"] >= COIN_STATUS_TTL:
+        tasks["bybit"] = _fetch_bybit_coin_status(session, creds["bybit_key"], creds["bybit_secret"])
+    if creds["okx_key"] and creds["okx_secret"] and creds["okx_passphrase"] and now - _coin_status_state["okx_ts"] >= COIN_STATUS_TTL:
+        tasks["okx"] = _fetch_okx_coin_status(session, creds["okx_key"], creds["okx_secret"], creds["okx_passphrase"])
+    if tasks:
+        results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        for ex, res in zip(tasks, results):
+            if isinstance(res, dict) and res:
+                _coin_status_state[ex] = res
+                _coin_status_state[f"{ex}_ts"] = time.monotonic()
+    return {"bybit": _coin_status_state["bybit"], "okx": _coin_status_state["okx"]}
 
 # Роутеры STON.fi v1 и v2. Параметр dex_version у /v1/swap/simulate — номер версии
 # (DexMajorVersion в api.ston.fi/api-doc/openapi.json; "v2" сервер отклоняет с 400).
@@ -417,14 +668,27 @@ def _toncenter_api_key() -> str:
     from app.config import settings  # локальный импорт: prices не зависит от конфигурации при импорте
     return getattr(settings, "TONCENTER_API_KEY", "") or ""
 
+async def shutdown_dedust_tasks() -> None:
+    """Отменяет фоновую задачу обновления резервов DeDust при остановке приложения."""
+    global _reserves_task
+    if _reserves_task is not None and not _reserves_task.done():
+        _reserves_task.cancel()
+        await asyncio.gather(_reserves_task, return_exceptions=True)
+    _reserves_task = None
+
 async def _reserves_job() -> None:
     routes_before = _dedust_state["routes"]
     _dedust_state["reserves_ts"] = time.monotonic()
-    # своя сессия: сессия запроса закроется раньше, чем закончится фоновое обновление
-    async with aiohttp.ClientSession() as session:
-        routes = await refresh_reserves(session, routes_before, _toncenter_api_key())
-    if _dedust_state["routes"] is routes_before:  # список за это время не перезагружался
-        _dedust_state["routes"] = routes
+    try:
+        # своя сессия: сессия запроса закроется раньше, чем закончится фоновое обновление
+        async with aiohttp.ClientSession() as session:
+            routes = await refresh_reserves(session, routes_before, _toncenter_api_key())
+        if _dedust_state["routes"] is routes_before:  # список за это время не перезагружался
+            _dedust_state["routes"] = routes
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("DeDust reserves background job error")
 
 def _schedule_reserves_refresh() -> None:
     global _reserves_task
@@ -483,24 +747,107 @@ def pick_ton_price(cex_prices: dict, dedust_routes: dict) -> float | None:
 async def _skip() -> tuple[float, None]:
     return 0.0, None
 
+def _round_price(price: float) -> float:
+    """Округление цены: для дешёвых токенов (< $0.01) сохраняем 8 знаков."""
+    return round(price, 6 if price >= 0.01 else 8)
+
+def _buy_on_cex(quote: dict, volume_usdt: float, withdraw_fee_coins: float | None = None,
+                fallback_withdraw_usdt: float = WITHDRAW_FEE) -> tuple[float, bool]:
+    """Покупка монеты на CEX с учётом L2-стакана (если загружен) и комиссий.
+
+    Возвращает (монет_после_вывода, мало_ликвидности_в_стакане).
+    """
+    gross_usdt = volume_usdt * (1 - CEX_FEE)
+    spend_usdt = gross_usdt if withdraw_fee_coins is not None else max(0.0, gross_usdt - fallback_withdraw_usdt)
+    if spend_usdt <= 0:
+        return 0.0, False
+    if "asks" in quote:
+        filled = fill_buy_orderbook(quote["asks"], spend_usdt)
+        if filled is None:
+            return 0.0, True
+        coins = filled[0]
+    else:
+        coins = spend_usdt / quote["ask"]
+    if withdraw_fee_coins is not None:
+        coins = max(0.0, coins - withdraw_fee_coins)
+    return coins, False
+
+def _sell_on_cex(quote: dict, coins_amount: float) -> tuple[float | None, bool]:
+    """Продажа монеты на CEX с учётом L2-стакана (если загружен) и торговой комиссии.
+
+    Возвращает (usdt_после_комиссии, мало_ликвидности_в_стакане).
+    """
+    if coins_amount <= 0:
+        return None, False
+    if "bids" in quote:
+        filled = fill_sell_orderbook(quote["bids"], coins_amount)
+        if filled is None:
+            return None, True
+        usdt_gross = filled[0]
+    else:
+        usdt_gross = coins_amount * quote["bid"]
+    return usdt_gross * (1 - CEX_FEE), False
+
 async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: str | None,
                            cex_quote: dict | None, dedust_routes: dict, volume_usdt: float,
-                           ton_price: float) -> dict:
+                           ton_price: float, *, cex_quotes: dict[str, dict | None] | None = None,
+                           coin_statuses: dict[str, dict | None] | None = None) -> dict:
     gas_ston = gas_usdt(GAS_TON_SWAP, ton_price)
-    # Покупка на CEX — по ask, продажа на CEX — по bid
-    has_cex = has_book(cex_quote)
-    coins_from_cex = (volume_usdt * (1 - CEX_FEE) - WITHDRAW_FEE) / cex_quote["ask"] if has_cex else 0.0
+    if cex_quotes is not None:
+        valid_cex = [(name, q) for name, q in cex_quotes.items() if has_book(q)]
+    elif has_book(cex_quote):
+        valid_cex = [(cex_name or "CEX", cex_quote)]
+    else:
+        valid_cex = []
+
+    statuses = coin_statuses or {}
+    # Оцениваем покупку на каждой бирже по стакану и комиссии вывода, предпочитая открытый вывод
+    buy_candidates = []
+    for name, q in valid_cex:
+        st = statuses.get(name) or {}
+        wd_open = st.get("withdraw_open", True)
+        wd_fee = st.get("withdraw_fee") if st else None
+        coins, depth_short = _buy_on_cex(q, volume_usdt, withdraw_fee_coins=wd_fee)
+        buy_candidates.append((wd_open, coins, depth_short, name, q))
+
+    if buy_candidates:
+        open_buys = [c for c in buy_candidates if c[0] and not c[2] and c[1] > 0]
+        pool_buys = open_buys or [c for c in buy_candidates if not c[2] and c[1] > 0] or buy_candidates
+        buy_wd_open, coins_from_cex, buy_depth_short, buy_cex_name, buy_quote = max(pool_buys, key=lambda c: c[1])
+        route1_suspended = not buy_wd_open
+    else:
+        buy_cex_name, buy_quote = cex_name or "CEX", None
+        coins_from_cex, buy_depth_short, route1_suspended = 0.0, False, False
+
+    effective_ston_in = max(0.0, volume_usdt - gas_ston)
+
     # Независимые симуляции STON.fi — параллельно
     (usdt_ston, router_sell), (coins_from_ston, router_buy) = await asyncio.gather(
-        simulate_stonfi(session, coin, "USDT", coins_from_cex) if has_cex else _skip(),
-        simulate_stonfi(session, "USDT", coin, volume_usdt - gas_ston),
+        simulate_stonfi(session, coin, "USDT", coins_from_cex) if coins_from_cex > 0 else _skip(),
+        simulate_stonfi(session, "USDT", coin, effective_ston_in),
     )
     # None = симуляция не удалась или нет котировки CEX: данных нет (а не убыток в весь объём)
     profit_cex_ston = (usdt_ston - gas_ston) - volume_usdt if usdt_ston else None
-    profit_ston_cex = (
-        (coins_from_ston * cex_quote["bid"]) * (1 - CEX_FEE) - volume_usdt
-        if has_cex and coins_from_ston else None
-    )
+
+    # Оцениваем продажу coins_from_ston на каждой бирже по стакану, предпочитая открытый депозит
+    sell_candidates = []
+    for name, q in valid_cex:
+        st = statuses.get(name) or {}
+        dep_open = st.get("deposit_open", True)
+        usdt_net, depth_short = _sell_on_cex(q, coins_from_ston) if coins_from_ston else (None, False)
+        sell_candidates.append((dep_open, usdt_net, depth_short, name, q))
+
+    if sell_candidates and coins_from_ston:
+        open_sells = [c for c in sell_candidates if c[0] and c[1] is not None]
+        pool_sells = open_sells or [c for c in sell_candidates if c[1] is not None] or sell_candidates
+        sell_dep_open, usdt_from_cex, sell_depth_short, sell_cex_name, sell_quote = max(
+            pool_sells, key=lambda c: c[1] if c[1] is not None else float("-inf")
+        )
+        profit_ston_cex = (usdt_from_cex - volume_usdt) if usdt_from_cex is not None else None
+        route2_suspended = not sell_dep_open
+    else:
+        sell_cex_name, sell_quote = (max(valid_cex, key=lambda item: item[1]["bid"]) if valid_cex else (cex_name or "CEX", None))
+        profit_ston_cex, sell_depth_short, route2_suspended = None, False, False
 
     # Свапы на DeDust считаются по x*y=k с комиссией пула (учитывают price impact)
     p1 = p2 = None
@@ -511,7 +858,11 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
         if coins_from_ston:
             usdt_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "sell"), coin, coins_from_ston)
             p1 = (usdt_dedust - gas_dedust) - volume_usdt
-        coins_from_dedust = dedust_swap(dedust_route_for(dedust_routes, coin, "buy"), "USDT", volume_usdt - gas_dedust)
+        effective_dedust_in = max(0.0, volume_usdt - gas_dedust)
+        coins_from_dedust = (
+            dedust_swap(dedust_route_for(dedust_routes, coin, "buy"), "USDT", effective_dedust_in)
+            if effective_dedust_in > 0 else 0.0
+        )
         if coins_from_dedust > 0:
             usdt_back_ston, router_back = await simulate_stonfi(session, coin, "USDT", coins_from_dedust)
             if usdt_back_ston:
@@ -530,7 +881,17 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
     route1_pct, route1_usdt = _profit_fields(profit_cex_ston, volume_usdt)
     route2_pct, route2_usdt = _profit_fields(profit_ston_cex, volume_usdt)
     route3_pct, route3_usdt = _profit_fields(profit_dex_to_dex, volume_usdt)
-    cex_label = cex_name or "CEX"
+
+    if valid_cex:
+        if profit_cex_ston is not None and (profit_ston_cex is None or profit_cex_ston >= profit_ston_cex):
+            header_cex_name, header_quote = buy_cex_name, buy_quote
+        elif profit_ston_cex is not None:
+            header_cex_name, header_quote = sell_cex_name, sell_quote
+        else:
+            header_cex_name, header_quote = valid_cex[0]
+    else:
+        header_cex_name, header_quote = cex_name or "CEX", cex_quote
+
     # Монета без листинга на CEX (X): CEX-маршрутов нет вовсе (label = None), только DEX↔DEX
     listed = is_cex_listed(coin)
     return {
@@ -538,15 +899,19 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
         "coin": coin,
         "coin_label": coin_label(coin),
         "links": dex_links(coin),
-        "cex_name": cex_label if listed else None,
-        "cex_price": round(cex_quote["last"], 6) if cex_quote else None,
-        "ston_price": round(volume_usdt / coins_from_ston, 6) if coins_from_ston else None,
-        "route1_label": f"{cex_label} → STON.fi" if listed else None,
+        "cex_name": header_cex_name if listed else None,
+        "cex_price": _round_price(header_quote["last"]) if header_quote else None,
+        "ston_price": _round_price(effective_ston_in / coins_from_ston) if coins_from_ston and effective_ston_in > 0 else None,
+        "route1_label": f"{buy_cex_name} → STON.fi" if listed else None,
         "route1_pct": route1_pct,
         "route1_usdt": route1_usdt,
-        "route2_label": f"STON.fi → {cex_label}" if listed else None,
+        "route1_depth_short": buy_depth_short if listed else False,
+        "route1_suspended": route1_suspended if listed else False,
+        "route2_label": f"STON.fi → {sell_cex_name}" if listed else None,
         "route2_pct": route2_pct,
         "route2_usdt": route2_usdt,
+        "route2_depth_short": sell_depth_short if listed else False,
+        "route2_suspended": route2_suspended if listed else False,
         "route3_label": f"DEX ({dex_route})",
         "route3_pct": route3_pct,
         "route3_usdt": route3_usdt,
@@ -570,12 +935,29 @@ def _profit_fields(profit: float | None, volume_usdt: float) -> tuple[float | No
         return None, None
     return round(profit / volume_usdt * 100, 2), round(profit, 2)
 
-def _cex_cex_result(coin: str, bybit: dict, okx: dict, volume_usdt: float) -> dict:
-    # Покупаем по ask одной биржи, продаём по bid другой
-    coins_b = (volume_usdt * (1 - CEX_FEE) - 1.0) / bybit["ask"]
-    profit_b_to_o = (coins_b * okx["bid"] * (1 - CEX_FEE)) - volume_usdt
-    coins_o = (volume_usdt * (1 - CEX_FEE) - 1.0) / okx["ask"]
-    profit_o_to_b = (coins_o * bybit["bid"] * (1 - CEX_FEE)) - volume_usdt
+def _cex_cex_leg(buy_quote: dict, sell_quote: dict, volume_usdt: float,
+                 buy_status: dict | None = None, sell_status: dict | None = None) -> tuple[float | None, bool, bool]:
+    """Считает прибыль CEX_A → CEX_B: (profit_usdt, depth_short, suspended)."""
+    b_st = buy_status or {}
+    s_st = sell_status or {}
+    suspended = (not b_st.get("withdraw_open", True)) or (not s_st.get("deposit_open", True))
+    wd_fee = b_st.get("withdraw_fee") if b_st else None
+    coins, buy_short = _buy_on_cex(buy_quote, volume_usdt, withdraw_fee_coins=wd_fee, fallback_withdraw_usdt=1.0)
+    if buy_short:
+        return None, True, suspended
+    if coins <= 0:
+        return -volume_usdt, False, suspended
+    usdt_out, sell_short = _sell_on_cex(sell_quote, coins)
+    if sell_short or usdt_out is None:
+        return None, True, suspended
+    return usdt_out - volume_usdt, False, suspended
+
+def _cex_cex_result(coin: str, bybit: dict, okx: dict, volume_usdt: float,
+                    *, bybit_status: dict | None = None, okx_status: dict | None = None) -> dict:
+    profit_b_to_o, short_b_to_o, susp_b_to_o = _cex_cex_leg(bybit, okx, volume_usdt, bybit_status, okx_status)
+    profit_o_to_b, short_o_to_b, susp_o_to_b = _cex_cex_leg(okx, bybit, volume_usdt, okx_status, bybit_status)
+    r1_pct, r1_usdt = _profit_fields(profit_b_to_o, volume_usdt)
+    r2_pct, r2_usdt = _profit_fields(profit_o_to_b, volume_usdt)
     return {
         "type": "cex_cex",
         "coin": coin,
@@ -584,21 +966,27 @@ def _cex_cex_result(coin: str, bybit: dict, okx: dict, volume_usdt: float) -> di
         "cex_price": round(bybit["last"], 2),
         "ston_price": round(okx["last"], 2),
         "route1_label": "Bybit → OKX",
-        "route1_pct": round((profit_b_to_o / volume_usdt) * 100, 2),
-        "route1_usdt": round(profit_b_to_o, 2),
+        "route1_pct": r1_pct,
+        "route1_usdt": r1_usdt,
+        "route1_depth_short": short_b_to_o,
+        "route1_suspended": susp_b_to_o,
         "route2_label": "OKX → Bybit",
-        "route2_pct": round((profit_o_to_b / volume_usdt) * 100, 2),
-        "route2_usdt": round(profit_o_to_b, 2),
+        "route2_pct": r2_pct,
+        "route2_usdt": r2_usdt,
+        "route2_depth_short": short_o_to_b,
+        "route2_suspended": susp_o_to_b,
         "route3_label": None,
-        "route3_pct": 0,
-        "route3_usdt": 0,
+        "route3_pct": None,
+        "route3_usdt": None,
     }
 
 async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: float = 1000.0) -> list:
-    cex_prices, dedust_routes = await asyncio.gather(
+    cex_prices, dedust_routes, coin_statuses = await asyncio.gather(
         fetch_cex_prices(session),
         get_dedust_routes(session),
+        get_cex_coin_statuses(session),
     )
+    await attach_cex_orderbooks(session, cex_prices)
 
     ton_price = pick_ton_price(cex_prices, dedust_routes)
     if ton_price is None:
@@ -608,22 +996,25 @@ async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: 
     for coin in ALL_COINS:
         bybit = cex_prices.get("bybit", {}).get(coin)
         okx = cex_prices.get("okx", {}).get(coin)
+        bybit_st = coin_statuses.get("bybit", {}).get(coin)
+        okx_st = coin_statuses.get("okx", {}).get(coin)
         if coin in DEX_SUPPORTED_COINS:
             if ton_price is None:
                 continue
-            # Без котировки CEX (временно нет bid/ask) CEX-маршруты = null,
+            cex_quotes = {"Bybit": bybit, "OKX": okx}
+            # Без котировок CEX (временно нет bid/ask) CEX-маршруты = null,
             # а DEX↔DEX всё равно считается
-            if has_book(bybit):
-                cex_name, quote = "Bybit", bybit
-            elif has_book(okx):
-                cex_name, quote = "OKX", okx
-            else:
-                cex_name, quote = None, None
-            if quote is None and not dedust_routes.get(coin):
+            if not any(has_book(q) for q in cex_quotes.values()) and not dedust_routes.get(coin):
                 continue
-            tasks.append(_dex_coin_result(session, coin, cex_name, quote, dedust_routes, volume_usdt, ton_price))
+            tasks.append(_dex_coin_result(
+                session, coin, None, None, dedust_routes, volume_usdt, ton_price,
+                cex_quotes=cex_quotes,
+                coin_statuses={"Bybit": bybit_st, "OKX": okx_st},
+            ))
         elif has_book(bybit) and has_book(okx):
-            tasks.append(_as_coro(_cex_cex_result(coin, bybit, okx, volume_usdt)))
+            tasks.append(_as_coro(_cex_cex_result(
+                coin, bybit, okx, volume_usdt, bybit_status=bybit_st, okx_status=okx_st
+            )))
 
     # gather сохраняет порядок — результаты идут в порядке ALL_COINS
     return list(await asyncio.gather(*tasks))

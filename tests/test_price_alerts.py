@@ -124,3 +124,33 @@ def test_other_send_errors_keep_rules(alerts_env, monkeypatch):
     seed("TON", 1.00, "bybit", 5)
     asyncio.run(A.process_price_alerts(FlakyBot(), {"bybit": {"TON": quote(1.05)}}))
     assert deleted == []
+    assert alerts_env[1] == []  # cooldown не ставится, если отправка не удалась
+
+
+def test_picks_closest_historical_point(alerts_env):
+    now = A.time.time()
+    # Обе точки в окне ±20 с от target_ts (5 мин назад), но 1.00 ближе к target_ts
+    A.price_history["TON"].append((now - 315, 0.90, "bybit"))
+    A.price_history["TON"].append((now - 301, 1.00, "bybit"))
+    bot = FakeBot()
+    asyncio.run(A.process_price_alerts(bot, {"bybit": {"TON": quote(1.05)}}))
+    assert "+5.00%" in bot.sent[0][1]
+
+
+def test_price_history_persists_across_restart(db_path, monkeypatch):
+    monkeypatch.setattr(A, "price_history", {c: A.deque(maxlen=720) for c in A.ALL_COINS})
+    monkeypatch.setattr(A, "_last_persisted_ts", {})
+
+    async def scenario():
+        await init_db()
+        seed("TON", 1.5, "bybit", 10)
+        await A.persist_latest_prices()
+        # Повторный вызов без новых точек не дублирует запись
+        await A.persist_latest_prices()
+        A.price_history["TON"].clear()
+        await A.restore_price_history()
+        return list(A.price_history["TON"])
+
+    restored = asyncio.run(scenario())
+    assert len(restored) == 1
+    assert restored[0][1:] == (1.5, "bybit")

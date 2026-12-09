@@ -11,6 +11,12 @@ class Settings(BaseSettings):
     DB_PATH: str = "alerts.db"
     # Необязательный ключ toncenter.com: без него ~1 запрос/с при обновлении резервов DeDust
     TONCENTER_API_KEY: str = ""
+    # Необязательные read-only API-ключи бирж для проверки статуса ввода/вывода и точных комиссий
+    BYBIT_API_KEY: str = ""
+    BYBIT_API_SECRET: str = ""
+    OKX_API_KEY: str = ""
+    OKX_API_SECRET: str = ""
+    OKX_PASSPHRASE: str = ""
     # DEBUG / INFO / WARNING / ERROR / CRITICAL
     LOG_LEVEL: str = "INFO"
 
