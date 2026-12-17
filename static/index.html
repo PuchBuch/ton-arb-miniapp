@@ -49,6 +49,15 @@
       font-size: 12px;
       cursor: pointer;
     }
+    button.swap-btn {
+      background: #2ea6ff22;
+      color: #2ea6ff;
+      border: 1px solid #2ea6ff55;
+      padding: 4px 9px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
     .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
     .tab {
       flex: 1;
@@ -279,7 +288,8 @@
         const links = s.type === 'ton_dex' ? [
           dexLink(s.links && s.links.stonfi, 'app.ston.fi', '↗ STON.fi'),
           dexLink(s.links && s.links.dedust, 'dedust.io', '↗ DeDust'),
-        ].join('') : '';
+          `<button class="swap-btn" onclick="executeSwap('${esc(s.coin)}', '${esc(s.coin_label || s.coin)}')">⚡ Купить (1 клик)</button>`,
+        ].filter(Boolean).join('') : '';
         const dexLinks = links ? `
           <div class="row" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #333; margin-bottom: 0;">
             ${links}
@@ -495,6 +505,66 @@
     async function deleteSpreadAlert(id) {
       await fetch(`/api/spread-alerts/${id}`, { method: 'DELETE', headers: authHeaders() });
       loadSpreadAlerts();
+    }
+
+    async function executeSwap(coin, label) {
+      if (!tg.initData) {
+        tg.showAlert('Откройте приложение через бота в Telegram.');
+        return;
+      }
+      const address = tonConnectUI.account && tonConnectUI.account.address;
+      if (!address) {
+        tonConnectUI.openModal();
+        return;
+      }
+      const vol = Number(document.getElementById('volumeInput').value || 1000);
+      if (!Number.isFinite(vol) || vol <= 0 || vol > 1000000) {
+        tg.showAlert('Укажите корректный объём (USDT) в калькуляторе.');
+        return;
+      }
+      let res;
+      try {
+        res = await fetch('/api/swap/prepare', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            coin,
+            direction: 'buy',
+            amount: vol,
+            sender_address: address,
+            slippage: 0.01
+          })
+        });
+      } catch (e) {
+        tg.HapticFeedback.notificationOccurred('error');
+        tg.showAlert('Нет связи с сервером при подготовке свапа.');
+        return;
+      }
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        tg.HapticFeedback.notificationOccurred('error');
+        tg.showAlert(typeof body.detail === 'string' ? body.detail : `Ошибка (${res.status})`);
+        return;
+      }
+      const data = await res.json();
+      const impactPct = ((data.price_impact || 0) * 100).toFixed(2);
+      const summary = `Свап ${vol} USDT → ~${Number(data.output_amount).toFixed(4)} ${label}\n` +
+                      `Price impact: ${impactPct}% · Газ: ~${Number(data.recommended_gas).toFixed(3)} TON\n\n` +
+                      `Открыть подтверждение в TON Connect?`;
+      tg.showConfirm(summary, async (ok) => {
+        if (!ok) return;
+        try {
+          await tonConnectUI.sendTransaction({
+            validUntil: Math.floor(Date.now() / 1000) + 300,
+            messages: data.messages
+          });
+          tg.HapticFeedback.notificationOccurred('success');
+          tg.showAlert('Транзакция отправлена в сеть TON.');
+        } catch (e) {
+          tg.HapticFeedback.notificationOccurred('error');
+          tg.showAlert('Транзакция отменена или не выполнена.');
+        }
+      });
     }
 
     loadSpreads();

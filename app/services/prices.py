@@ -439,6 +439,101 @@ async def simulate_stonfi(session: aiohttp.ClientSession, offer_coin: str, ask_c
     best = max(results, key=lambda r: r[0])
     return best if best[0] > 0 else (0.0, None)
 
+# ---------- Swap.coffee DEX-агрегатор и сборка транзакций ----------
+
+SWAP_COFFEE_API = "https://backend.swap.coffee"
+
+def _swap_coffee_api_key() -> str:
+    from app.config import settings
+    return getattr(settings, "SWAP_COFFEE_API_KEY", "") or ""
+
+def _swap_coffee_headers() -> dict:
+    headers = {"Content-Type": "application/json"}
+    key = _swap_coffee_api_key()
+    if key:
+        headers["X-Api-Key"] = key
+    return headers
+
+def swap_coffee_token(coin: str) -> dict:
+    return {
+        "blockchain": "ton",
+        "address": "native" if coin == "TON" else TON_JETTONS[coin],
+    }
+
+async def simulate_swap_coffee(session: aiohttp.ClientSession | None, offer_coin: str, ask_coin: str,
+                               amount: float) -> dict | None:
+    """Строит оптимальный мульти-DEX маршрут через Swap.coffee /v1/route (единицы — человеческие)."""
+    if session is None or amount <= 0 or offer_coin not in TON_JETTONS or ask_coin not in TON_JETTONS:
+        return None
+    payload = {
+        "input_token": swap_coffee_token(offer_coin),
+        "output_token": swap_coffee_token(ask_coin),
+        "input_amount": float(amount),
+    }
+    try:
+        async with session.post(f"{SWAP_COFFEE_API}/v1/route", json=payload,
+                                headers=_swap_coffee_headers(), timeout=5) as resp:
+            if resp.status != 200:
+                logger.debug("Swap.coffee /v1/route %s→%s: HTTP %s", offer_coin, ask_coin, resp.status)
+                return None
+            data = await resp.json()
+            out_amount = float(data.get("output_amount") or 0)
+            if out_amount <= 0 or not data.get("paths"):
+                return None
+            return {
+                "output_amount": out_amount,
+                "recommended_gas": float(data.get("recommended_gas") or GAS_TON_SWAP),
+                "price_impact": float(data.get("price_impact") or 0.0),
+                "paths": data["paths"],
+            }
+    except Exception as e:
+        logger.debug("Swap.coffee /v1/route %s→%s error: %s", offer_coin, ask_coin, e)
+    return None
+
+async def build_swap_coffee_transactions(session: aiohttp.ClientSession, offer_coin: str, ask_coin: str,
+                                         amount: float, sender_address: str,
+                                         slippage: float = 0.01) -> dict | None:
+    """Строит маршрут и готовые сообщения TonConnect через Swap.coffee /v2/route/transactions."""
+    route = await simulate_swap_coffee(session, offer_coin, ask_coin, amount)
+    if not route:
+        return None
+    tx_payload = {
+        "sender_address": sender_address,
+        "slippage": slippage,
+        "paths": route["paths"],
+    }
+    try:
+        async with session.post(f"{SWAP_COFFEE_API}/v2/route/transactions", json=tx_payload,
+                                headers=_swap_coffee_headers(), timeout=8) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                logger.warning("Swap.coffee /v2/route/transactions HTTP %s: %s", resp.status, body[:300])
+                return None
+            data = await resp.json()
+    except Exception:
+        logger.exception("Swap.coffee /v2/route/transactions error")
+        return None
+
+    messages = []
+    for tx in data.get("transactions") or []:
+        msg = {
+            "address": tx["address"],
+            "amount": str(tx["value"]),
+            "payload": tx["cell"],
+        }
+        if tx.get("stateInit"):
+            msg["stateInit"] = tx["stateInit"]
+        messages.append(msg)
+    if not messages:
+        return None
+    return {
+        "route_id": data.get("route_id"),
+        "output_amount": route["output_amount"],
+        "recommended_gas": route["recommended_gas"],
+        "price_impact": route["price_impact"],
+        "messages": messages,
+    }
+
 def amm_out(amount_in: float, reserve_in: float, reserve_out: float, fee: float) -> float:
     """Выход свапа в пуле x*y=k: комиссия удерживается со входа."""
     if amount_in <= 0 or reserve_in <= 0 or reserve_out <= 0:
@@ -791,7 +886,8 @@ def _sell_on_cex(quote: dict, coins_amount: float) -> tuple[float | None, bool]:
 async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: str | None,
                            cex_quote: dict | None, dedust_routes: dict, volume_usdt: float,
                            ton_price: float, *, cex_quotes: dict[str, dict | None] | None = None,
-                           coin_statuses: dict[str, dict | None] | None = None) -> dict:
+                           coin_statuses: dict[str, dict | None] | None = None,
+                           use_aggregator: bool = False) -> dict:
     gas_ston = gas_usdt(GAS_TON_SWAP, ton_price)
     if cex_quotes is not None:
         valid_cex = [(name, q) for name, q in cex_quotes.items() if has_book(q)]
@@ -821,13 +917,24 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
 
     effective_ston_in = max(0.0, volume_usdt - gas_ston)
 
-    # Независимые симуляции STON.fi — параллельно
-    (usdt_ston, router_sell), (coins_from_ston, router_buy) = await asyncio.gather(
+    async def _no_agg():
+        return None
+
+    # Независимые симуляции STON.fi (и Swap.coffee при наличии ключа) — параллельно
+    (usdt_ston, router_sell), (coins_from_ston, router_buy), agg_sell, agg_buy = await asyncio.gather(
         simulate_stonfi(session, coin, "USDT", coins_from_cex) if coins_from_cex > 0 else _skip(),
         simulate_stonfi(session, "USDT", coin, effective_ston_in),
+        simulate_swap_coffee(session, coin, "USDT", coins_from_cex) if use_aggregator and coins_from_cex > 0 else _no_agg(),
+        simulate_swap_coffee(session, "USDT", coin, effective_ston_in) if use_aggregator and effective_ston_in > 0 else _no_agg(),
     )
     # None = симуляция не удалась или нет котировки CEX: данных нет (а не убыток в весь объём)
     profit_cex_ston = (usdt_ston - gas_ston) - volume_usdt if usdt_ston else None
+    route1_dex = "STON.fi"
+    if agg_sell:
+        agg_profit_sell = (agg_sell["output_amount"] - gas_usdt(agg_sell["recommended_gas"], ton_price)) - volume_usdt
+        if profit_cex_ston is None or agg_profit_sell > profit_cex_ston:
+            profit_cex_ston = agg_profit_sell
+            route1_dex = "Swap.coffee"
 
     # Оцениваем продажу coins_from_ston на каждой бирже по стакану, предпочитая открытый депозит
     sell_candidates = []
@@ -848,6 +955,28 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
     else:
         sell_cex_name, sell_quote = (max(valid_cex, key=lambda item: item[1]["bid"]) if valid_cex else (cex_name or "CEX", None))
         profit_ston_cex, sell_depth_short, route2_suspended = None, False, False
+
+    route2_dex = "STON.fi"
+    if agg_buy and valid_cex:
+        agg_coins = agg_buy["output_amount"]
+        agg_sell_cands = []
+        for name, q in valid_cex:
+            st = statuses.get(name) or {}
+            dep_open = st.get("deposit_open", True)
+            u_net, d_short = _sell_on_cex(q, agg_coins)
+            agg_sell_cands.append((dep_open, u_net, d_short, name))
+        open_agg = [c for c in agg_sell_cands if c[0] and c[1] is not None]
+        pool_agg = open_agg or [c for c in agg_sell_cands if c[1] is not None]
+        if pool_agg:
+            agg_dep_open, agg_usdt, _, agg_sell_name = max(pool_agg, key=lambda c: c[1])
+            gas_diff = gas_usdt(agg_buy["recommended_gas"], ton_price) - gas_ston
+            agg_profit_buy = (agg_usdt - gas_diff) - volume_usdt
+            if profit_ston_cex is None or agg_profit_buy > profit_ston_cex:
+                profit_ston_cex = agg_profit_buy
+                sell_cex_name = agg_sell_name
+                sell_depth_short = False
+                route2_suspended = not agg_dep_open
+                route2_dex = "Swap.coffee"
 
     # Свапы на DeDust считаются по x*y=k с комиссией пула (учитывают price impact)
     p1 = p2 = None
@@ -902,12 +1031,12 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
         "cex_name": header_cex_name if listed else None,
         "cex_price": _round_price(header_quote["last"]) if header_quote else None,
         "ston_price": _round_price(effective_ston_in / coins_from_ston) if coins_from_ston and effective_ston_in > 0 else None,
-        "route1_label": f"{buy_cex_name} → STON.fi" if listed else None,
+        "route1_label": f"{buy_cex_name} → {route1_dex}" if listed else None,
         "route1_pct": route1_pct,
         "route1_usdt": route1_usdt,
         "route1_depth_short": buy_depth_short if listed else False,
         "route1_suspended": route1_suspended if listed else False,
-        "route2_label": f"STON.fi → {sell_cex_name}" if listed else None,
+        "route2_label": f"{route2_dex} → {sell_cex_name}" if listed else None,
         "route2_pct": route2_pct,
         "route2_usdt": route2_usdt,
         "route2_depth_short": sell_depth_short if listed else False,
@@ -916,8 +1045,8 @@ async def _dex_coin_result(session: aiohttp.ClientSession, coin: str, cex_name: 
         "route3_pct": route3_pct,
         "route3_usdt": route3_usdt,
         # какой роутер STON.fi (v1/v2) дал лучший результат в маршруте; None — STON.fi не участвовал
-        "route1_ston_router": router_sell if profit_cex_ston is not None else None,
-        "route2_ston_router": router_buy if profit_ston_cex is not None else None,
+        "route1_ston_router": router_sell if profit_cex_ston is not None and route1_dex == "STON.fi" else None,
+        "route2_ston_router": router_buy if profit_ston_cex is not None and route2_dex == "STON.fi" else None,
         "route3_ston_router": router_dex,
         # unix-время самых старых резервов DeDust в маршруте; API превращает его в возраст
         "dedust_reserves_at": route_reserves_at(route) if route else None,
@@ -992,6 +1121,7 @@ async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: 
     if ton_price is None:
         logger.warning("Нет цены TON (ни CEX, ни DeDust) — DEX-маршруты не считаются: газ не пересчитать")
 
+    use_agg = bool(_swap_coffee_api_key())
     tasks = []
     for coin in ALL_COINS:
         bybit = cex_prices.get("bybit", {}).get(coin)
@@ -1010,6 +1140,7 @@ async def calculate_full_arbitrage(session: aiohttp.ClientSession, volume_usdt: 
                 session, coin, None, None, dedust_routes, volume_usdt, ton_price,
                 cex_quotes=cex_quotes,
                 coin_statuses={"Bybit": bybit_st, "OKX": okx_st},
+                use_aggregator=use_agg,
             ))
         elif has_book(bybit) and has_book(okx):
             tasks.append(_as_coro(_cex_cex_result(

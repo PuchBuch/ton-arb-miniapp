@@ -4,6 +4,7 @@ import math
 import time
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
+from typing import Literal
 import aiohttp
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -25,6 +26,8 @@ from app.security import verify_telegram_init_data
 from app.services.prices import (
     ALERT_COINS,
     ALL_COINS,
+    DEX_SUPPORTED_COINS,
+    build_swap_coffee_transactions,
     calculate_full_arbitrage,
     coin_label,
     fetch_cex_prices,
@@ -123,6 +126,29 @@ class CreateSpreadAlertBody(BaseModel):
         v = v.strip().upper()
         if v not in ALL_COINS:
             raise ValueError(f"coin must be one of: {', '.join(ALL_COINS)}")
+        return v
+
+class PrepareSwapBody(BaseModel):
+    coin: str
+    direction: Literal["buy", "sell"] = "buy"
+    amount: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    sender_address: str = Field(min_length=10, max_length=128)
+    slippage: float = Field(default=0.01, ge=0.001, le=0.5, allow_inf_nan=False)
+
+    @field_validator("coin")
+    @classmethod
+    def coin_supported(cls, v: str) -> str:
+        v = v.strip().upper()
+        if v not in DEX_SUPPORTED_COINS:
+            raise ValueError(f"coin must be one of: {', '.join(DEX_SUPPORTED_COINS)}")
+        return v
+
+    @field_validator("sender_address")
+    @classmethod
+    def strip_sender(cls, v: str) -> str:
+        v = v.strip()
+        if len(v) < 10:
+            raise ValueError("Invalid sender_address")
         return v
 
 @app.get("/", response_class=HTMLResponse)
@@ -257,3 +283,21 @@ async def api_delete_spread_alert(alert_id: int, x_telegram_init_data: str = Hea
     user = verify_telegram_init_data(x_telegram_init_data)
     await delete_spread_alert(alert_id, user["id"])
     return {"status": "ok"}
+
+@app.post("/api/swap/prepare")
+async def api_prepare_swap(body: PrepareSwapBody, x_telegram_init_data: str = Header(default="")):
+    verify_telegram_init_data(x_telegram_init_data)
+    offer_coin = "USDT" if body.direction == "buy" else body.coin
+    ask_coin = body.coin if body.direction == "buy" else "USDT"
+    if _http_session is not None and not _http_session.closed:
+        result = await build_swap_coffee_transactions(
+            _http_session, offer_coin, ask_coin, body.amount, body.sender_address, body.slippage
+        )
+    else:
+        async with aiohttp.ClientSession() as session:
+            result = await build_swap_coffee_transactions(
+                session, offer_coin, ask_coin, body.amount, body.sender_address, body.slippage
+            )
+    if not result:
+        raise HTTPException(status_code=502, detail="Не удалось построить маршрут свапа")
+    return result
