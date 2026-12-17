@@ -76,6 +76,18 @@
     .pos { color: #34c759; font-weight: 600; }
     .neg { color: #ff453a; }
     .muted { color: var(--tg-theme-hint-color, #8e8e93); font-size: 12px; }
+    .verdict {
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin: 6px 0 10px 0;
+      font-size: 12.5px;
+      line-height: 1.35;
+    }
+    .verdict.profit { background: #34c7591a; border: 1px solid #34c75955; color: #34c759; font-weight: 600; }
+    .verdict.warn { background: #ff9f0a1a; border: 1px solid #ff9f0a55; color: #ffb340; }
+    .verdict.loss { background: #ffffff08; border: 1px solid #3a3a3c; color: var(--tg-theme-hint-color, #8e8e93); }
+    .route-best { background: #34c75914; border-radius: 7px; padding: 5px 7px; margin-left: -7px; margin-right: -7px; }
+    .route-dim { opacity: 0.72; }
     .disclaimer {
       font-size: 11px;
       color: var(--tg-theme-hint-color, #8e8e93);
@@ -113,6 +125,7 @@
   </div>
 
   <!-- Список спредов -->
+  <div id="bestDealBanner"></div>
   <div id="spreadsMeta" class="muted" style="margin: -4px 2px 8px;"></div>
   <div id="spreadsContainer"><div class="card muted">Загрузка котировок...</div></div>
 
@@ -230,12 +243,44 @@
 
     // Резервы DeDust старше минуты (или неизвестной свежести) — расчёт DEX↔DEX ненадёжен
     const DEDUST_STALE_AFTER_S = 60;
+    function isDedustStale(s) {
+      if (s.type !== 'ton_dex') return false;
+      const age = s.dedust_reserves_age;
+      return age === null || age === undefined || age > DEDUST_STALE_AFTER_S;
+    }
+
     function dedustStaleNote(s) {
       if (s.type !== 'ton_dex' || s.route3_pct === null || s.route3_pct === undefined) return '';
       const age = s.dedust_reserves_age;
-      if (age !== null && age !== undefined && age <= DEDUST_STALE_AFTER_S) return '';
+      if (!isDedustStale(s)) return '';
       const detail = (age === null || age === undefined) ? '' : ` (${esc(age)} с назад)`;
       return `<div class="row"><span class="neg">⚠ Данные DeDust устарели${detail}</span></div>`;
+    }
+
+    // Превращаем "OKX → STON.fi" или "DEX (STON.fi → DeDust)" в понятное действие
+    function humanRoute(label) {
+      if (!label) return '';
+      const clean = label.replace(/^DEX \((.+)\)$/, '$1');
+      const parts = clean.split('→').map(x => x.trim());
+      if (parts.length === 2) {
+        return `Купить на <b>${esc(parts[0])}</b> → продать на <b>${esc(parts[1])}</b>`;
+      }
+      return esc(label);
+    }
+
+    function analyzeCard(s) {
+      const stale3 = isDedustStale(s);
+      const routes = [
+        { idx: 1, label: s.route1_label, pct: s.route1_pct, usdt: s.route1_usdt, depthShort: s.route1_depth_short, suspended: s.route1_suspended, stale: false },
+        { idx: 2, label: s.route2_label, pct: s.route2_pct, usdt: s.route2_usdt, depthShort: s.route2_depth_short, suspended: s.route2_suspended, stale: false },
+        { idx: 3, label: s.route3_label, pct: s.route3_pct, usdt: s.route3_usdt, depthShort: false, suspended: false, stale: stale3 },
+      ].filter(r => r.label);
+
+      const verified = routes.filter(r => r.pct !== null && r.pct !== undefined && !r.suspended && !r.stale);
+      const bestVerified = verified.length ? verified.reduce((a, b) => (b.usdt > a.usdt ? b : a)) : null;
+      const anyValid = routes.filter(r => r.pct !== null && r.pct !== undefined && !r.suspended);
+      const bestAny = anyValid.length ? anyValid.reduce((a, b) => (b.usdt > a.usdt ? b : a)) : null;
+      return { routes, bestVerified, bestAny };
     }
 
     // Только https-ссылка на ожидаемый домен DEX, иначе ссылку не показываем
@@ -255,17 +300,50 @@
 
     function renderSpreads() {
       const container = document.getElementById('spreadsContainer');
-      const items = currentFilter === 'all'
+      const banner = document.getElementById('bestDealBanner');
+      const rawItems = currentFilter === 'all'
         ? cachedSpreads
         : cachedSpreads.filter(s => s.type === currentFilter);
 
-      if (!items.length) {
+      if (!rawItems.length) {
+        banner.innerHTML = '';
         container.innerHTML = '<div class="card muted">Нет данных для выбранной категории.</div>';
         return;
       }
 
+      // Сортируем: сначала подтверждённые прибыльные сделки, потом остальные по лучшему результату
+      const analyzed = rawItems.map(s => ({ s, info: analyzeCard(s) }));
+      analyzed.sort((a, b) => {
+        const aProf = a.info.bestVerified && a.info.bestVerified.usdt > 0 ? 1 : 0;
+        const bProf = b.info.bestVerified && b.info.bestVerified.usdt > 0 ? 1 : 0;
+        if (aProf !== bProf) return bProf - aProf;
+        const aVal = a.info.bestVerified ? a.info.bestVerified.usdt : -1e9;
+        const bVal = b.info.bestVerified ? b.info.bestVerified.usdt : -1e9;
+        return bVal - aVal;
+      });
+
+      const topProfitable = analyzed.find(x => x.info.bestVerified && x.info.bestVerified.usdt > 0);
+      if (topProfitable) {
+        const { s, info } = topProfitable;
+        const b = info.bestVerified;
+        banner.innerHTML = `
+          <div class="card" style="border: 1px solid #34c75966; background: #34c75912;">
+            <div style="font-weight: 700; color: #34c759; margin-bottom: 4px;">
+              🔥 Лучшая сделка: ${esc(s.coin_label || s.coin)} (+${esc(b.usdt)} $ / +${esc(b.pct)}%)
+            </div>
+            <div style="font-size: 13px;">${humanRoute(b.label)}</div>
+            <div class="muted" style="margin-top: 4px;">Чистая прибыль уже с учётом комиссий, стакана и газа TON.</div>
+          </div>`;
+      } else {
+        banner.innerHTML = `
+          <div class="card" style="border: 1px solid #3a3a3c;">
+            <div style="font-weight: 600; font-size: 13px;">⏳ Подтверждённых прибыльных связок сейчас нет</div>
+            <div class="muted" style="margin-top: 3px;">Отрицательный спред означает убыток при входе прямо сейчас. Попробуйте другой объём или поставьте спред-алерт ниже.</div>
+          </div>`;
+      }
+
       container.innerHTML = '';
-      items.forEach(s => {
+      analyzed.forEach(({ s, info }) => {
         const secondPrice = s.ston_price === null ? 'нет данных' : `$${esc(s.ston_price)}`;
         const secondLabel = s.type === 'ton_dex' ? `STON: ${secondPrice}` : `OKX: ${secondPrice}`;
         const firstPrice = s.cex_price === null ? 'нет данных' : `$${esc(s.cex_price)}`;
@@ -274,21 +352,37 @@
           ? (s.cex_name ? `${esc(s.cex_name)}: ${firstPrice}` : '')
           : `Bybit: ${firstPrice}`;
         const pricesLine = [firstLabel, secondLabel].filter(Boolean).join(' | ');
-        const routeRow = (label, pct, usdt, depthShort, suspended) => {
-          if (!label) return '';
-          const suspTag = suspended ? ' <span class="neg">(сеть закрыта)</span>' : '';
+
+        let verdictHtml = '';
+        if (info.bestVerified && info.bestVerified.usdt > 0) {
+          const b = info.bestVerified;
+          verdictHtml = `<div class="verdict profit">💰 Прибыль +${esc(b.usdt)} $ (+${esc(b.pct)}%):<br><span style="font-weight:400;color:#fff">${humanRoute(b.label)}</span></div>`;
+        } else if (info.bestAny && info.bestAny.usdt > 0 && info.bestAny.stale) {
+          verdictHtml = `<div class="verdict warn">⚠ Возможный плюс по DeDust не подтверждён — резервы устарели</div>`;
+        } else if (info.bestVerified) {
+          const b = info.bestVerified;
+          verdictHtml = `<div class="verdict loss">Сейчас невыгодно · лучший вариант: ${esc(b.usdt)} $ (${esc(b.pct)}%)</div>`;
+        } else {
+          verdictHtml = `<div class="verdict loss">Недостаточно данных для расчёта прибыли</div>`;
+        }
+
+        const bestIdx = info.bestVerified && info.bestVerified.usdt > 0 ? info.bestVerified.idx : -1;
+        const routeRow = (r) => {
+          const suspTag = r.suspended ? ' <span class="neg">(сеть закрыта)</span>' : '';
+          const staleTag = r.stale && r.pct > 0 ? ' <span class="neg">(устарело)</span>' : '';
+          const rowCls = r.idx === bestIdx ? 'row route-best' : (r.pct !== null && r.pct <= 0 ? 'row route-dim' : 'row');
           return `
-            <div class="row">
-              <span>${esc(label)}${suspTag}:</span>
-              ${fmtSpread(pct, usdt, depthShort)}
+            <div class="${rowCls}">
+              <span>${humanRoute(r.label)}${suspTag}${staleTag}</span>
+              ${fmtSpread(r.pct, r.usdt, r.depthShort)}
             </div>`;
         };
-        const thirdRow = routeRow(s.route3_label, s.route3_pct, s.route3_usdt, false, false) + dedustStaleNote(s);
+        const routesHtml = info.routes.map(routeRow).join('') + dedustStaleNote(s);
         // Ссылки строит сервер по адресам контрактов (не по тикерам)
         const links = s.type === 'ton_dex' ? [
           dexLink(s.links && s.links.stonfi, 'app.ston.fi', '↗ STON.fi'),
           dexLink(s.links && s.links.dedust, 'dedust.io', '↗ DeDust'),
-          `<button class="swap-btn" onclick="executeSwap('${esc(s.coin)}', '${esc(s.coin_label || s.coin)}')">⚡ Купить (1 клик)</button>`,
+          `<button class="swap-btn" onclick="executeSwap('${esc(s.coin)}', '${esc(s.coin_label || s.coin)}')">⚡ Купить ${esc(s.coin)} (1 клик)</button>`,
         ].filter(Boolean).join('') : '';
         const dexLinks = links ? `
           <div class="row" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #333; margin-bottom: 0;">
@@ -301,9 +395,8 @@
               <strong>${esc(s.coin_label || s.coin)} / USDT</strong>
               <span class="muted">${pricesLine}</span>
             </div>
-            ${routeRow(s.route1_label, s.route1_pct, s.route1_usdt, s.route1_depth_short, s.route1_suspended)}
-            ${routeRow(s.route2_label, s.route2_pct, s.route2_usdt, s.route2_depth_short, s.route2_suspended)}
-            ${thirdRow}
+            ${verdictHtml}
+            ${routesHtml}
             ${dexLinks}
           </div>
         `;
